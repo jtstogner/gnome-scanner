@@ -2,6 +2,22 @@
 
 A Linux desktop document scanning application built with **Rust** (`eframe`/`egui` + `scanner-core`) and **Python** (`docling_worker` using **Docling** for OCR).
 
+## Screenshots
+
+*All screenshots below use synthetic sample pages.*
+
+### Workspace & Page Enhancement (Dark Theme)
+![GNOME Scanner main workspace and enhancement inspector](docs/screenshots/main-workspace-dark.png)
+
+### Docling OCR Overlay & Content Block Editor
+![Docling OCR bounding boxes, block selection, and sensitivity controls](docs/screenshots/ocr-overlay-dark.png)
+
+### Interactive Crop & Multi-Format Export
+![Interactive canvas crop handles and PDF/image export panel](docs/screenshots/crop-and-export-dark.png)
+
+### Light Adwaita Theme
+![GNOME Scanner in Light Adwaita theme with OCR overlay](docs/screenshots/light-theme-ocr.png)
+
 ## Features
 
 - **Hardware & Network Scanning (SANE)**

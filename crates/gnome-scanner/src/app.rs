@@ -91,6 +91,13 @@ pub(crate) enum ContentUndoEntry {
     SessionAndOcr(Option<OcrResult>),
 }
 
+struct DemoCaptureState {
+    out_dir: PathBuf,
+    stage: usize,
+    frame_wait: usize,
+    screenshot_requested: bool,
+}
+
 pub struct ScannerApp {
     pub(crate) session: DocumentSession,
     pub(crate) selected_page: Option<usize>,
@@ -177,6 +184,7 @@ pub struct ScannerApp {
     preview_cache: Option<(String, PageTransforms, TextureHandle, [u32; 2])>,
     uncropped_cache: Option<(String, PageTransforms, TextureHandle, [u32; 2])>,
     thumb_cache: HashMap<String, (PageTransforms, TextureHandle)>,
+    demo_capture_state: Option<DemoCaptureState>,
 }
 
 impl ScannerApp {
@@ -325,7 +333,84 @@ impl ScannerApp {
             preview_cache: None,
             uncropped_cache: None,
             thumb_cache: HashMap::new(),
+            demo_capture_state: None,
         };
+
+        if let (Some(demo_dir), Some(out_dir)) = (
+            std::env::var_os("GNOME_SCANNER_DEMO_DIR"),
+            std::env::var_os("GNOME_SCANNER_SCREENSHOT_OUT"),
+        ) {
+            let demo_dir = PathBuf::from(demo_dir);
+            let out_dir = PathBuf::from(out_dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            let _ = app.session.add_page_from_file(
+                demo_dir.join("sample_page_1.png"),
+                150,
+                Some("Sample Page 1 (Flatbed)".to_string()),
+            );
+            let _ = app.session.add_page_from_file(
+                demo_dir.join("sample_page_2.png"),
+                150,
+                Some("Sample Page 2 (Flatbed)".to_string()),
+            );
+            app.selected_page = Some(0);
+            app.pdf_title = "Quarterly Greenhouse Sensor Report".to_string();
+            app.devices = vec![ScannerDevice {
+                name: "escl:sample-mfp-01".to_string(),
+                vendor: "Northstar".to_string(),
+                model: "Office MFP-4200".to_string(),
+                device_type: "flatbed/ADF scanner".to_string(),
+                is_video_device: false,
+            }];
+            app.selected_device_idx = Some(0);
+            app.capabilities = ScannerCapabilities {
+                sources: vec![
+                    "Flatbed".to_string(),
+                    "Automatic Document Feeder".to_string(),
+                ],
+                modes: vec![
+                    "Color".to_string(),
+                    "Gray".to_string(),
+                    "Lineart".to_string(),
+                ],
+                resolutions: vec![150, 300, 600],
+                has_adf: true,
+                adf_source_name: Some("Automatic Document Feeder".to_string()),
+                flatbed_source_name: Some("Flatbed".to_string()),
+            };
+            app.selected_source = "Flatbed".to_string();
+            app.selected_mode = "Color".to_string();
+            app.selected_dpi = 300;
+            app.worker_status = Some(WorkerStatus {
+                available: true,
+                docling_installed: true,
+                python_version: "3.13.9".to_string(),
+                docling_version: Some("2.159.0".to_string()),
+                executable: "/home/demo/.local/share/gnome-scanner/venv/bin/python3".to_string(),
+                message: "Docling OCR ready".to_string(),
+            });
+            if let Ok(raw) = std::fs::read_to_string(demo_dir.join("sample_ocr.json")) {
+                if let Ok(mut ocr) = serde_json::from_str::<OcrResult>(&raw) {
+                    ocr.ensure_block_ids();
+                    app.ocr_json_pretty =
+                        serde_json::to_string_pretty(&ocr.docling_json).unwrap_or_default();
+                    app.ocr_result = Some(ocr);
+                }
+            }
+            app.dark_mode = true;
+            apply_adwaita_theme(&cc.egui_ctx, true);
+            app.inspector_tab = InspectorTab::Enhance;
+            app.show_ocr_overlay = false;
+            app.crop_mode = false;
+            app.status_message = "Ready — 2 sample pages loaded (300 DPI)".to_string();
+            app.demo_capture_state = Some(DemoCaptureState {
+                out_dir,
+                stage: 0,
+                frame_wait: 12,
+                screenshot_requested: false,
+            });
+            return app;
+        }
 
         if !app.session.is_empty() && !has_saved {
             app.status_message =
@@ -2201,6 +2286,83 @@ impl ScannerApp {
 
 impl eframe::App for ScannerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|ev| {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    Some(std::sync::Arc::clone(image))
+                } else {
+                    None
+                }
+            })
+        });
+        if let (Some(img), Some(ref mut demo)) = (captured, self.demo_capture_state.as_mut()) {
+            let names = [
+                "main-workspace-dark.png",
+                "ocr-overlay-dark.png",
+                "crop-and-export-dark.png",
+                "light-theme-ocr.png",
+            ];
+            if let Some(name) = names.get(demo.stage) {
+                let raw: Vec<u8> = img
+                    .pixels
+                    .iter()
+                    .flat_map(|c| [c.r(), c.g(), c.b(), c.a()])
+                    .collect();
+                if let Some(rgba) =
+                    image::RgbaImage::from_raw(img.width() as u32, img.height() as u32, raw)
+                {
+                    let _ = rgba.save(demo.out_dir.join(name));
+                }
+            }
+            demo.stage += 1;
+            demo.frame_wait = 10;
+            demo.screenshot_requested = false;
+            match demo.stage {
+                1 => {
+                    self.dark_mode = true;
+                    apply_adwaita_theme(ctx, true);
+                    self.inspector_tab = InspectorTab::Ocr;
+                    self.show_ocr_overlay = true;
+                    self.selected_ocr_block = Some(2);
+                    self.crop_mode = false;
+                    self.status_message =
+                        "Docling OCR complete: 2 page(s), 10 text region(s)".to_string();
+                }
+                2 => {
+                    self.dark_mode = true;
+                    apply_adwaita_theme(ctx, true);
+                    self.inspector_tab = InspectorTab::Export;
+                    self.show_ocr_overlay = false;
+                    self.selected_ocr_block = None;
+                    self.crop_mode = true;
+                    if let Some(p) = self.session.pages_mut().get_mut(0) {
+                        p.transforms.crop = scanner_core::CropRect {
+                            left: 0.04,
+                            top: 0.03,
+                            right: 0.04,
+                            bottom: 0.04,
+                        };
+                    }
+                    self.status_message = "Adjust crop handles on Page 1".to_string();
+                }
+                3 => {
+                    self.dark_mode = false;
+                    apply_adwaita_theme(ctx, false);
+                    if let Some(p) = self.session.pages_mut().get_mut(0) {
+                        p.transforms.crop = scanner_core::CropRect::default();
+                    }
+                    self.crop_mode = false;
+                    self.inspector_tab = InspectorTab::Ocr;
+                    self.show_ocr_overlay = true;
+                    self.selected_ocr_block = Some(0);
+                    self.status_message = "Docling OCR ready · Light Adwaita theme".to_string();
+                }
+                _ => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
         self.poll_events(ctx);
         self.handle_keyboard_shortcuts(ctx);
         self.render_top_toolbar(ctx);
@@ -2209,6 +2371,20 @@ impl eframe::App for ScannerApp {
         ui_inspector::render(self, ctx);
         ui_canvas::render(self, ctx);
         self.handle_dropped_files(ctx);
+
+        if let Some(ref mut demo) = self.demo_capture_state {
+            if !demo.screenshot_requested {
+                if demo.frame_wait > 0 {
+                    demo.frame_wait -= 1;
+                } else {
+                    demo.screenshot_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
+                }
+            }
+            ctx.request_repaint();
+        }
     }
 }
 
