@@ -14,7 +14,7 @@ fn render_active_banners(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egu
 
         egui::Frame::group(ui.style())
             .fill(accent_color(app.dark_mode).gamma_multiply(0.14))
-            .stroke(egui::Stroke::new(1.0, accent_color(app.dark_mode)))
+            .stroke(egui::Stroke::new(1.0_f32, accent_color(app.dark_mode)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -54,7 +54,7 @@ fn render_active_banners(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egu
         ctx.request_repaint_after(Duration::from_millis(80));
         egui::Frame::group(ui.style())
             .fill(accent_color(app.dark_mode).gamma_multiply(0.14))
-            .stroke(egui::Stroke::new(1.0, accent_color(app.dark_mode)))
+            .stroke(egui::Stroke::new(1.0_f32, accent_color(app.dark_mode)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -244,7 +244,7 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                 ui.painter().rect_stroke(
                     img_rect,
                     0.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)),
                     egui::StrokeKind::Outside,
                 );
 
@@ -334,7 +334,7 @@ fn handle_interactive_crop(
     p.rect_stroke(
         crop_rect,
         0.0,
-        egui::Stroke::new(2.0, accent),
+        egui::Stroke::new(2.0_f32, accent),
         egui::StrokeKind::Inside,
     );
 
@@ -366,7 +366,7 @@ fn handle_interactive_crop(
             pos,
             6.0,
             egui::Color32::WHITE,
-            egui::Stroke::new(2.0, accent),
+            egui::Stroke::new(2.0_f32, accent),
         );
     }
 
@@ -479,7 +479,7 @@ fn render_selected_block_bar(app: &mut ScannerApp, ui: &mut egui::Ui, page_idx: 
 
     egui::Frame::group(ui.style())
         .fill(accent_color(app.dark_mode).gamma_multiply(0.12))
-        .stroke(egui::Stroke::new(1.0, accent_color(app.dark_mode)))
+        .stroke(egui::Stroke::new(1.0_f32, accent_color(app.dark_mode)))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("Block #{}", block_idx + 1));
@@ -643,9 +643,9 @@ fn render_ocr_overlay(
             fill,
             egui::Stroke::new(
                 if is_selected || resp.hovered() {
-                    1.8
+                    1.8_f32
                 } else {
-                    1.0
+                    1.0_f32
                 },
                 stroke_color,
             ),
@@ -660,7 +660,7 @@ fn render_ocr_overlay(
                     ghost,
                     2.0,
                     egui::Color32::from_rgba_unmultiplied(246, 211, 45, 55),
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(246, 211, 45)),
+                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(246, 211, 45)),
                     egui::StrokeKind::Inside,
                 );
             }

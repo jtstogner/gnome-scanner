@@ -1911,7 +1911,7 @@ impl ScannerApp {
             painter.rect_stroke(
                 screen_rect.shrink(12.0),
                 12.0,
-                egui::Stroke::new(3.0, accent_color(self.dark_mode)),
+                egui::Stroke::new(3.0_f32, accent_color(self.dark_mode)),
                 egui::StrokeKind::Inside,
             );
             painter.text(

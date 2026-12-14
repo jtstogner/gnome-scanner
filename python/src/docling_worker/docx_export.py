@@ -137,7 +137,11 @@ def _write_minimal_docx(blocks: list[tuple[str, Any]], output_path: Path) -> Non
             rows_xml = []
             for row in payload:
                 cells_xml = "".join(
-                    f"<w:tc><w:p><w:r><w:t xml:space=\"preserve\">{escape(c)}</w:t></w:r></w:p></w:tc>"
+                    (
+                        '<w:tc><w:p><w:r><w:t xml:space="preserve">'
+                        f"{escape(c)}"
+                        "</w:t></w:r></w:p></w:tc>"
+                    )
                     for c in row
                 )
                 rows_xml.append(f"<w:tr>{cells_xml}</w:tr>")
@@ -156,7 +160,8 @@ def _write_minimal_docx(blocks: list[tuple[str, Any]], output_path: Path) -> Non
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="rels" '
+        'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Override PartName="/word/document.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'

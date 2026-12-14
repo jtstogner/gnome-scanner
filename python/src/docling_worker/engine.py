@@ -277,10 +277,12 @@ def _wrap_html_document(page_fragments: list[str]) -> str:
         "  <meta charset=\"utf-8\">\n"
         "  <title>Scanned Document</title>\n"
         "  <style>\n"
-        "    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1e1e1e; }\n"
+        "    body { font-family: system-ui, sans-serif; max-width: 900px; "
+        "margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1e1e1e; }\n"
         "    table { border-collapse: collapse; width: 100%; margin: 1rem 0; }\n"
         "    th, td { border: 1px solid #ccc; padding: 0.4rem 0.6rem; text-align: left; }\n"
-        "    hr.page-break { border: 0; border-top: 1px dashed #bbb; margin: 2rem 0; page-break-after: always; }\n"
+        "    hr.page-break { border: 0; border-top: 1px dashed #bbb; "
+        "margin: 2rem 0; page-break-after: always; }\n"
         "  </style>\n"
         "</head>\n"
         "<body>\n"
@@ -301,7 +303,9 @@ def _image_dimensions(path: Path) -> tuple[float, float]:
         return (1000.0, 1000.0)
 
 
-def _page_size_from_doc(doc: Any, page_no: int, fallback: tuple[float, float]) -> tuple[float, float]:
+def _page_size_from_doc(
+    doc: Any, page_no: int, fallback: tuple[float, float]
+) -> tuple[float, float]:
     pages = getattr(doc, "pages", None)
     if isinstance(pages, dict):
         page_obj = pages.get(page_no) or pages.get(str(page_no))

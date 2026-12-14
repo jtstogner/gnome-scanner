@@ -20,7 +20,7 @@ from docling_worker.engine import run_docling_ocr
 
 @dataclass
 class _FakeBBox:
-    l: float
+    l: float  # noqa: E741
     t: float
     r: float
     b: float
@@ -259,7 +259,10 @@ class EngineAndCliTests(unittest.TestCase):
         self.assertIn("not found", event["message"].lower())
 
     def test_html_and_docx_export(self) -> None:
-        md = "# Document Title\n\n- First item\n- Second item\n\n| Col1 | Col2 |\n| --- | --- |\n| A | B |\n"
+        md = (
+            "# Document Title\n\n- First item\n- Second item\n\n"
+            "| Col1 | Col2 |\n| --- | --- |\n| A | B |\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             docx_path = Path(tmp) / "out.docx"
             markdown_to_docx(md, docx_path)
@@ -292,7 +295,12 @@ class EngineAndCliTests(unittest.TestCase):
                     {
                         "p.png": _FakeDocument(
                             markdown="Hello **World**",
-                            items=[_FakeItem("Hello World", [_FakeProv(1, _FakeBBox(10, 10, 200, 40))])],
+                            items=[
+                                _FakeItem(
+                                    "Hello World",
+                                    [_FakeProv(1, _FakeBBox(10, 10, 200, 40))],
+                                )
+                            ],
                             width=400,
                             height=400,
                         )
@@ -304,6 +312,7 @@ class EngineAndCliTests(unittest.TestCase):
 
     def test_cli_forwards_sensitivity_options(self) -> None:
         from unittest.mock import patch
+
         from docling_worker.protocol import OcrResult
 
         captured: dict = {}

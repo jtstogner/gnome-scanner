@@ -122,7 +122,7 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                                 ui.visuals().faint_bg_color
                             })
                             .stroke(if is_selected {
-                                egui::Stroke::new(1.5, accent_color(app.dark_mode))
+                                egui::Stroke::new(1.5_f32, accent_color(app.dark_mode))
                             } else {
                                 ui.visuals().widgets.noninteractive.bg_stroke
                             }),

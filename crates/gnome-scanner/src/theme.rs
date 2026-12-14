@@ -10,12 +10,12 @@ pub fn apply_adwaita_theme(ctx: &egui::Context, dark_mode: bool) {
         v.extreme_bg_color = egui::Color32::from_rgb(24, 24, 24);
         v.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(48, 48, 48);
         v.widgets.noninteractive.bg_stroke =
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(66, 66, 66));
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(66, 66, 66));
         v.widgets.inactive.bg_fill = egui::Color32::from_rgb(58, 58, 58);
         v.widgets.hovered.bg_fill = egui::Color32::from_rgb(72, 72, 72);
         v.widgets.active.bg_fill = egui::Color32::from_rgb(53, 132, 228); // Adwaita Blue
         v.selection.bg_fill = egui::Color32::from_rgb(53, 132, 228);
-        v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
         v
     } else {
         let mut v = egui::Visuals::light();
@@ -27,7 +27,7 @@ pub fn apply_adwaita_theme(ctx: &egui::Context, dark_mode: bool) {
         v.widgets.hovered.bg_fill = egui::Color32::from_rgb(220, 224, 230);
         v.widgets.active.bg_fill = egui::Color32::from_rgb(28, 113, 216);
         v.selection.bg_fill = egui::Color32::from_rgb(28, 113, 216);
-        v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
         v
     };
 
