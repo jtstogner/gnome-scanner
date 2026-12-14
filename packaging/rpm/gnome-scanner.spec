@@ -1,0 +1,54 @@
+%global debug_package %{nil}
+
+Name:           gnome-scanner
+Version:        %{?_version}%{!?_version:0.1.0}
+Release:        1%{?dist}
+Summary:        Linux document scanner with PDF, image, and Docling OCR export
+
+License:        MIT
+URL:            https://github.com/gnome-scanner/gnome-scanner
+Source0:        gnome-scanner-staging.tar.gz
+
+Requires:       sane-backends
+Requires:       python3 >= 3.10
+
+%description
+GNOME Scanner discovers SANE flatbed and ADF scanners, provides non-destructive
+page editing, exports multi-page PDFs and images, and integrates Docling OCR
+for Markdown, Plain Text, structured JSON, and Searchable PDFs.
+
+%prep
+%setup -q -n gnome-scanner-staging
+
+%install
+mkdir -p %{buildroot}%{_bindir}
+mkdir -p %{buildroot}%{_datadir}/gnome-scanner/python
+mkdir -p %{buildroot}%{_datadir}/applications
+mkdir -p %{buildroot}%{_datadir}/metainfo
+mkdir -p %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
+mkdir -p %{buildroot}%{_datadir}/icons/hicolor/256x256/apps
+
+install -m 0755 bin/gnome-scanner %{buildroot}%{_bindir}/gnome-scanner
+install -m 0755 bin/gnome-scanner-setup-ocr %{buildroot}%{_bindir}/gnome-scanner-setup-ocr
+cp -r python/* %{buildroot}%{_datadir}/gnome-scanner/python/
+install -m 0644 share/applications/io.github.gnome_scanner.GnomeScanner.desktop \
+    %{buildroot}%{_datadir}/applications/io.github.gnome_scanner.GnomeScanner.desktop
+install -m 0644 share/metainfo/io.github.gnome_scanner.GnomeScanner.metainfo.xml \
+    %{buildroot}%{_datadir}/metainfo/io.github.gnome_scanner.GnomeScanner.metainfo.xml
+install -m 0644 share/icons/hicolor/scalable/apps/io.github.gnome_scanner.GnomeScanner.svg \
+    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.gnome_scanner.GnomeScanner.svg
+install -m 0644 share/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeScanner.png \
+    %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeScanner.png
+
+%files
+%{_bindir}/gnome-scanner
+%{_bindir}/gnome-scanner-setup-ocr
+%{_datadir}/gnome-scanner/python
+%{_datadir}/applications/io.github.gnome_scanner.GnomeScanner.desktop
+%{_datadir}/metainfo/io.github.gnome_scanner.GnomeScanner.metainfo.xml
+%{_datadir}/icons/hicolor/scalable/apps/io.github.gnome_scanner.GnomeScanner.svg
+%{_datadir}/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeScanner.png
+
+%changelog
+* Mon Dec 14 2026 gnome-scanner contributors <maintainers@gnome-scanner.local> - 0.1.0-1
+- Initial release

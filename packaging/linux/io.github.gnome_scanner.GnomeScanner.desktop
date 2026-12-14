@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=GNOME Scanner
+GenericName=Document Scanner
+Comment=Scan documents to PDF, images, and searchable Docling OCR text
+Exec=gnome-scanner
+Icon=io.github.gnome_scanner.GnomeScanner
+Terminal=false
+Type=Application
+Categories=Graphics;Scanning;Office;Utility;
+Keywords=scanner;sane;pdf;ocr;docling;adf;document;
+StartupNotify=true
+StartupWMClass=io.github.gnome_scanner.GnomeScanner

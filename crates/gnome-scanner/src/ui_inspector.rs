@@ -1,0 +1,785 @@
+use crate::app::{ImageExportScope, InspectorTab, OcrPreviewTab, ScannerApp};
+use crate::theme::accent_color;
+use eframe::egui;
+use scanner_core::{
+    ColorFilter, CropRect, ImageExportFormat, OcrEngine, PageTransforms, PdfPageSize,
+};
+
+pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
+    if !app.show_inspector {
+        return;
+    }
+
+    let max_width = (ctx.screen_rect().width() * 0.42).max(280.0);
+    egui::SidePanel::right("inspector_panel")
+        .resizable(true)
+        .default_width(320.0)
+        .width_range(260.0..=max_width)
+        .show(ctx, |ui| {
+            ui.set_max_width(ui.available_width());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.style_mut().spacing.slider_width = (ui.available_width() - 135.0).clamp(80.0, 160.0);
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut app.inspector_tab, InspectorTab::Enhance, "Enhance");
+                ui.selectable_value(&mut app.inspector_tab, InspectorTab::Export, "Export");
+                ui.selectable_value(&mut app.inspector_tab, InspectorTab::Ocr, "OCR (Docling)");
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    match app.inspector_tab {
+                        InspectorTab::Enhance => render_enhance_tab(app, ui),
+                        InspectorTab::Export => render_export_tab(app, ctx, ui),
+                        InspectorTab::Ocr => render_ocr_tab(app, ctx, ui),
+                    }
+                });
+        });
+}
+
+fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
+    let Some(page_idx) = app.selected_page else {
+        ui.label("Select a page to adjust deskew, brightness, contrast, crop, or color filter.");
+        return;
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Auto-Deskew")
+            .on_hover_text("Estimate and straighten tilted text lines")
+            .clicked()
+        {
+            app.auto_deskew_page(page_idx);
+        }
+        if ui
+            .button("Auto-Crop")
+            .on_hover_text("Automatically trim dark borders and outer blank margins")
+            .clicked()
+        {
+            app.auto_crop_page(page_idx);
+        }
+        ui.toggle_value(&mut app.crop_mode, "Drag Crop");
+    });
+    ui.add_space(6.0);
+
+    let mut changed = false;
+    let mut apply_all = false;
+    let mut reset_page = false;
+
+    // Snapshot for undo before slider drag / filter click
+    let snapshot_before = app
+        .session
+        .pages()
+        .get(page_idx)
+        .map(|p| p.transforms.clone());
+    let mut record_undo_on_release = false;
+
+    if let Some(page) = app.session.pages_mut().get_mut(page_idx) {
+        ui.heading("Straighten & Tone");
+        let deskew_resp = ui.add(
+            egui::Slider::new(&mut page.transforms.deskew_degrees, -15.0..=15.0)
+                .step_by(0.1)
+                .suffix("°")
+                .text("Deskew"),
+        );
+        changed |= deskew_resp.changed();
+        record_undo_on_release |= deskew_resp.drag_started();
+
+        let bright_resp = ui
+            .add(egui::Slider::new(&mut page.transforms.brightness, -100..=100).text("Brightness"));
+        changed |= bright_resp.changed();
+        record_undo_on_release |= bright_resp.drag_started();
+
+        let contrast_resp = ui
+            .add(egui::Slider::new(&mut page.transforms.contrast, -100.0..=100.0).text("Contrast"));
+        changed |= contrast_resp.changed();
+        record_undo_on_release |= contrast_resp.drag_started();
+
+        if ui
+            .checkbox(
+                &mut page.transforms.auto_contrast,
+                "Auto-Contrast (Document Stretch)",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+
+        let sharp_resp =
+            ui.add(egui::Slider::new(&mut page.transforms.sharpen, 0.0..=2.0).text("Sharpen"));
+        changed |= sharp_resp.changed();
+        record_undo_on_release |= sharp_resp.drag_started();
+
+        ui.add_space(8.0);
+        ui.heading("Color Mode");
+        let mut mode_kind = match page.transforms.filter {
+            ColorFilter::Original => 0,
+            ColorFilter::Grayscale => 1,
+            ColorFilter::DocumentBw { .. } => 2,
+        };
+        let prev_kind = mode_kind;
+        ui.radio_value(&mut mode_kind, 0, "Original Color");
+        ui.radio_value(&mut mode_kind, 1, "Grayscale");
+        ui.radio_value(&mut mode_kind, 2, "Document Black & White");
+
+        if mode_kind != prev_kind {
+            changed = true;
+            page.transforms.filter = match mode_kind {
+                1 => ColorFilter::Grayscale,
+                2 => ColorFilter::DocumentBw { threshold: 150 },
+                _ => ColorFilter::Original,
+            };
+        }
+
+        if let ColorFilter::DocumentBw { ref mut threshold } = page.transforms.filter {
+            let mut t = i32::from(*threshold);
+            let th_resp = ui.add(egui::Slider::new(&mut t, 40..=220).text("B&W Threshold"));
+            if th_resp.changed() {
+                *threshold = t as u8;
+                changed = true;
+            }
+            record_undo_on_release |= th_resp.drag_started();
+        }
+
+        ui.add_space(8.0);
+        ui.heading("Crop Margins (%)");
+        let mut left_pct = page.transforms.crop.left * 100.0;
+        let mut right_pct = page.transforms.crop.right * 100.0;
+        let mut top_pct = page.transforms.crop.top * 100.0;
+        let mut bottom_pct = page.transforms.crop.bottom * 100.0;
+
+        let r_top = ui.add(egui::Slider::new(&mut top_pct, 0.0..=45.0).text("Top %"));
+        let r_bot = ui.add(egui::Slider::new(&mut bottom_pct, 0.0..=45.0).text("Bottom %"));
+        let r_left = ui.add(egui::Slider::new(&mut left_pct, 0.0..=45.0).text("Left %"));
+        let r_right = ui.add(egui::Slider::new(&mut right_pct, 0.0..=45.0).text("Right %"));
+
+        if r_top.changed() || r_bot.changed() || r_left.changed() || r_right.changed() {
+            page.transforms.crop = CropRect {
+                left: left_pct / 100.0,
+                top: top_pct / 100.0,
+                right: right_pct / 100.0,
+                bottom: bottom_pct / 100.0,
+            }
+            .clamped();
+            changed = true;
+        }
+        record_undo_on_release |= r_top.drag_started()
+            || r_bot.drag_started()
+            || r_left.drag_started()
+            || r_right.drag_started();
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reset Page").clicked() {
+                reset_page = true;
+            }
+            if ui.button("Apply to All Pages").clicked() {
+                apply_all = true;
+            }
+        });
+    }
+
+    if record_undo_on_release {
+        if let Some(prev_t) = snapshot_before {
+            // Temporarily restore, push undo, then keep new value
+            if let Some(cur) = app
+                .session
+                .pages()
+                .get(page_idx)
+                .map(|p| p.transforms.clone())
+            {
+                if let Some(p) = app.session.pages_mut().get_mut(page_idx) {
+                    p.transforms = prev_t;
+                }
+                app.session.record_undo_point();
+                if let Some(p) = app.session.pages_mut().get_mut(page_idx) {
+                    p.transforms = cur;
+                }
+            }
+        }
+    }
+
+    if reset_page {
+        app.session.record_undo_point();
+        if let Some(p) = app.session.pages_mut().get_mut(page_idx) {
+            p.transforms = PageTransforms::default();
+        }
+        changed = true;
+    }
+    if apply_all {
+        app.session.apply_transforms_to_all(page_idx);
+        changed = true;
+    }
+    if changed {
+        let _ = app.session.save_manifest();
+        app.invalidate_ocr();
+    }
+}
+
+fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    ui.heading("Export as PDF");
+    let field_w = (ui.available_width() - 125.0).max(80.0);
+    let combo_w = (ui.available_width() - 95.0).clamp(100.0, 190.0);
+
+    ui.horizontal(|ui| {
+        ui.label("Title:");
+        ui.add(egui::TextEdit::singleline(&mut app.pdf_title).desired_width(field_w));
+        if app.ocr_result.is_some() && ui.small_button("From OCR").clicked() {
+            app.suggest_title_from_ocr();
+        }
+    });
+
+    egui::ComboBox::from_label("Page Size")
+        .width(combo_w)
+        .selected_text(app.pdf_page_size.label())
+        .show_ui(ui, |ui| {
+            for sz in [PdfPageSize::Original, PdfPageSize::Letter, PdfPageSize::A4] {
+                ui.selectable_value(&mut app.pdf_page_size, sz, sz.label());
+            }
+        });
+
+    let dpi_label = match app.pdf_max_dpi {
+        None => "Original DPI".to_string(),
+        Some(d) => format!("{d} DPI (Compressed)"),
+    };
+    egui::ComboBox::from_label("Resolution")
+        .width(combo_w)
+        .selected_text(dpi_label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut app.pdf_max_dpi, None, "Original DPI");
+            ui.selectable_value(&mut app.pdf_max_dpi, Some(300), "300 DPI");
+            ui.selectable_value(&mut app.pdf_max_dpi, Some(200), "200 DPI (Balanced)");
+            ui.selectable_value(&mut app.pdf_max_dpi, Some(150), "150 DPI (Small Email)");
+        });
+
+    let mut q_pdf = i32::from(app.pdf_quality);
+    if ui
+        .add(egui::Slider::new(&mut q_pdf, 30..=100).text("JPEG Quality"))
+        .changed()
+    {
+        app.pdf_quality = q_pdf as u8;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        let save_pdf =
+            egui::Button::new(egui::RichText::new("Save PDF...").color(egui::Color32::WHITE))
+                .fill(accent_color(app.dark_mode));
+
+        if ui
+            .add_enabled(!app.session.is_empty() && !app.is_busy(), save_pdf)
+            .on_hover_text("Shortcut: Ctrl+S")
+            .clicked()
+        {
+            app.export_pdf_dialog(ctx, false);
+        }
+
+        if ui
+            .add_enabled(
+                app.ocr_result.is_some() && !app.session.is_empty() && !app.is_busy(),
+                egui::Button::new("Save Searchable PDF..."),
+            )
+            .on_hover_text("Embeds invisible Docling OCR text layer on each page")
+            .clicked()
+        {
+            app.export_pdf_dialog(ctx, true);
+        }
+    });
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.heading("Export as Images");
+
+    egui::ComboBox::from_label("Format")
+        .width(combo_w)
+        .selected_text(app.image_format.label())
+        .show_ui(ui, |ui| {
+            for fmt in [
+                ImageExportFormat::Png,
+                ImageExportFormat::Jpeg,
+                ImageExportFormat::Tiff,
+                ImageExportFormat::Webp,
+            ] {
+                ui.selectable_value(&mut app.image_format, fmt, fmt.label());
+            }
+        });
+
+    if app.image_format == ImageExportFormat::Jpeg {
+        let mut q_img = i32::from(app.image_quality);
+        if ui
+            .add(egui::Slider::new(&mut q_img, 30..=100).text("JPEG Quality"))
+            .changed()
+        {
+            app.image_quality = q_img as u8;
+        }
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.radio_value(
+            &mut app.image_scope,
+            ImageExportScope::SelectedPage,
+            "Selected Page",
+        );
+        ui.radio_value(
+            &mut app.image_scope,
+            ImageExportScope::AllPages,
+            "All Pages (Folder)",
+        );
+    });
+
+    if ui
+        .add_enabled(
+            !app.session.is_empty() && !app.is_busy(),
+            egui::Button::new("Export Image(s)..."),
+        )
+        .clicked()
+    {
+        app.export_images_dialog(ctx);
+    }
+}
+
+fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    ui.heading("Docling OCR Engine");
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        match &app.worker_status {
+            Some(status) if status.docling_installed => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(87, 227, 137),
+                    format!(
+                        "Ready: Docling {}",
+                        status.docling_version.as_deref().unwrap_or("installed")
+                    ),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Python {} ({})",
+                            status.python_version, status.executable
+                        ))
+                        .small(),
+                    )
+                    .wrap(),
+                );
+            }
+            Some(status) => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(246, 211, 45),
+                    "Docling Python package not installed",
+                );
+                ui.small(&status.message);
+            }
+            None => {
+                ui.label("Checking Docling worker status...");
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !app.is_installing_ocr,
+                    egui::Button::new("Re-check").small(),
+                )
+                .clicked()
+            {
+                app.refresh_worker_status(ctx);
+            }
+            let install_label = if app
+                .worker_status
+                .as_ref()
+                .is_some_and(|s| s.docling_installed)
+            {
+                "Update Docling"
+            } else {
+                "Install Docling"
+            };
+            if ui
+                .add_enabled(!app.is_busy(), egui::Button::new(install_label).small())
+                .on_hover_text("Create/update ~/.local/share/gnome-scanner/venv with Docling")
+                .clicked()
+            {
+                app.start_install_ocr(ctx);
+            }
+            if app.is_installing_ocr {
+                ui.spinner();
+            }
+        });
+
+        if !app.ocr_install_log.is_empty() {
+            ui.add_space(4.0);
+            let log_text = app.ocr_install_log.join("\n");
+            let mut log_buf = log_text;
+            egui::ScrollArea::vertical()
+                .max_height(110.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut log_buf)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+        }
+    });
+
+    ui.add_space(6.0);
+    let combo_w = (ui.available_width() - 95.0).clamp(100.0, 190.0);
+    let field_w = (ui.available_width() - 95.0).max(80.0);
+
+    egui::ComboBox::from_label("OCR Backend")
+        .width(combo_w)
+        .selected_text(app.ocr_engine.label())
+        .show_ui(ui, |ui| {
+            for eng in [
+                OcrEngine::Auto,
+                OcrEngine::RapidOcr,
+                OcrEngine::EasyOcr,
+                OcrEngine::Tesseract,
+            ] {
+                ui.selectable_value(&mut app.ocr_engine, eng, eng.label());
+            }
+        });
+
+    ui.horizontal(|ui| {
+        ui.label("Languages:");
+        ui.add(egui::TextEdit::singleline(&mut app.ocr_languages_input).desired_width(field_w))
+            .on_hover_text("Comma-separated language codes, e.g. en,fr,de");
+    });
+    ui.checkbox(&mut app.ocr_force_full_page, "Force full-page OCR");
+
+    ui.add_space(6.0);
+    ui.strong("OCR Sensitivity");
+    let mut sens_changed = false;
+    ui.horizontal_wrapped(|ui| {
+        let is_high = (app.ocr_confidence - 0.25).abs() < 0.02
+            && (app.ocr_det_box_thresh - 0.30).abs() < 0.02
+            && (app.ocr_scale - 4.0).abs() < 0.1;
+        let is_bal = (app.ocr_confidence - 0.50).abs() < 0.02
+            && (app.ocr_det_box_thresh - 0.50).abs() < 0.02
+            && (app.ocr_scale - 3.0).abs() < 0.1;
+        let is_strict = (app.ocr_confidence - 0.75).abs() < 0.02
+            && (app.ocr_det_box_thresh - 0.65).abs() < 0.02
+            && (app.ocr_scale - 2.5).abs() < 0.1;
+
+        if ui
+            .selectable_label(is_high, "High (Faint/Small)")
+            .on_hover_text("Catches faint, small, or footer text")
+            .clicked()
+        {
+            app.ocr_confidence = 0.25;
+            app.ocr_det_box_thresh = 0.30;
+            app.ocr_scale = 4.0;
+            sens_changed = true;
+        }
+        if ui
+            .selectable_label(is_bal, "Balanced")
+            .on_hover_text("Docling default sensitivity")
+            .clicked()
+        {
+            app.ocr_confidence = 0.50;
+            app.ocr_det_box_thresh = 0.50;
+            app.ocr_scale = 3.0;
+            sens_changed = true;
+        }
+        if ui
+            .selectable_label(is_strict, "Strict")
+            .on_hover_text("Fewer false-positive boxes on noisy scans")
+            .clicked()
+        {
+            app.ocr_confidence = 0.75;
+            app.ocr_det_box_thresh = 0.65;
+            app.ocr_scale = 2.5;
+            sens_changed = true;
+        }
+    });
+
+    sens_changed |= ui
+        .add(
+            egui::Slider::new(&mut app.ocr_confidence, 0.10..=0.90)
+                .step_by(0.05)
+                .text("Min Confidence"),
+        )
+        .on_hover_text("Lower catches fainter text; higher filters uncertain characters")
+        .changed();
+    sens_changed |= ui
+        .add(
+            egui::Slider::new(&mut app.ocr_det_box_thresh, 0.15..=0.85)
+                .step_by(0.05)
+                .text("Box Detection"),
+        )
+        .on_hover_text("Lower detects smaller or low-contrast text regions (RapidOCR)")
+        .changed();
+    sens_changed |= ui
+        .add(
+            egui::Slider::new(&mut app.ocr_scale, 1.5..=5.0)
+                .step_by(0.5)
+                .suffix("×")
+                .text("Render Scale"),
+        )
+        .on_hover_text("Higher resolution improves small/fine-print detection (slower)")
+        .changed();
+
+    if sens_changed {
+        app.save_current_settings();
+    }
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        if app.is_running_ocr {
+            let cancel_btn =
+                egui::Button::new(egui::RichText::new("Cancel OCR").color(egui::Color32::WHITE))
+                    .fill(egui::Color32::from_rgb(192, 28, 40));
+            if ui.add(cancel_btn).clicked() {
+                app.cancel_active_operation();
+            }
+            ui.spinner();
+        } else {
+            let run_btn = egui::Button::new(
+                egui::RichText::new("Run Docling OCR").color(egui::Color32::WHITE),
+            )
+            .fill(accent_color(app.dark_mode));
+            if ui
+                .add_enabled(!app.session.is_empty() && !app.is_busy(), run_btn)
+                .clicked()
+            {
+                app.start_ocr(ctx);
+            }
+        }
+    });
+
+    if let Some(frac) = app.progress_fraction {
+        ui.add(egui::ProgressBar::new(frac).show_percentage());
+    }
+
+    if app.ocr_result.is_some() {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(
+                &mut app.ocr_preview_tab,
+                OcrPreviewTab::Markdown,
+                "Markdown",
+            );
+            ui.selectable_value(
+                &mut app.ocr_preview_tab,
+                OcrPreviewTab::PlainText,
+                "Plain Text",
+            );
+            ui.selectable_value(&mut app.ocr_preview_tab, OcrPreviewTab::Html, "HTML");
+            ui.selectable_value(&mut app.ocr_preview_tab, OcrPreviewTab::Json, "JSON");
+        });
+
+        let mut export_kind: Option<&'static str> = None;
+        let current_text_for_copy = {
+            let ocr = app.ocr_result.as_ref().unwrap();
+            match app.ocr_preview_tab {
+                OcrPreviewTab::Markdown => ocr.markdown.clone(),
+                OcrPreviewTab::PlainText => ocr.plain_text.clone(),
+                OcrPreviewTab::Html => ocr.html.clone(),
+                OcrPreviewTab::Json => app.ocr_json_pretty.clone(),
+            }
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Copy").clicked() {
+                ctx.copy_text(current_text_for_copy);
+                app.status_message = "Copied OCR output to clipboard".to_string();
+            }
+            if ui.small_button("Save .md").clicked() {
+                export_kind = Some("md");
+            }
+            if ui.small_button("Save .txt").clicked() {
+                export_kind = Some("txt");
+            }
+            if ui.small_button("Save .html").clicked() {
+                export_kind = Some("html");
+            }
+            if ui.small_button("Save .docx").clicked() {
+                export_kind = Some("docx");
+            }
+            if ui.small_button("Save .json").clicked() {
+                export_kind = Some("json");
+            }
+        });
+        if let Some(kind) = export_kind {
+            app.export_ocr_dialog(kind);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!app.is_busy(), egui::Button::new("Save Searchable PDF..."))
+                .clicked()
+            {
+                app.export_pdf_dialog(ctx, true);
+            }
+            ui.checkbox(&mut app.show_ocr_overlay, "Show OCR Boxes");
+        });
+
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .max_height(260.0)
+            .show(ui, |ui| match app.ocr_preview_tab {
+                OcrPreviewTab::Markdown => {
+                    if let Some(ref mut ocr) = app.ocr_result {
+                        ui.small("Editable — changes apply to .md and .docx exports:");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ocr.markdown)
+                                .desired_width(f32::INFINITY)
+                                .code_editor(),
+                        );
+                    }
+                }
+                OcrPreviewTab::PlainText => {
+                    if let Some(ref mut ocr) = app.ocr_result {
+                        ui.small(
+                            "Editable — changes apply to .txt exports and PDF title suggestions:",
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ocr.plain_text)
+                                .desired_width(f32::INFINITY)
+                                .code_editor(),
+                        );
+                    }
+                }
+                OcrPreviewTab::Html => {
+                    let mut buf = app
+                        .ocr_result
+                        .as_ref()
+                        .map(|o| o.html.clone())
+                        .unwrap_or_default();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut buf)
+                            .desired_width(f32::INFINITY)
+                            .code_editor(),
+                    );
+                }
+                OcrPreviewTab::Json => {
+                    let mut buf = app.ocr_json_pretty.clone();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut buf)
+                            .desired_width(f32::INFINITY)
+                            .code_editor(),
+                    );
+                }
+            });
+
+        if let Some(page_idx) = app.selected_page {
+            render_content_blocks_section(app, ui, page_idx);
+        }
+    }
+}
+
+fn render_content_blocks_section(app: &mut ScannerApp, ui: &mut egui::Ui, page_idx: usize) {
+    let blocks: Vec<(usize, String)> = app
+        .ocr_result
+        .as_ref()
+        .and_then(|ocr| ocr.pages.iter().find(|p| p.page_index == page_idx))
+        .map(|p| {
+            p.blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i, b.text.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if blocks.is_empty() {
+        return;
+    }
+
+    let has_patches = app
+        .session
+        .pages()
+        .get(page_idx)
+        .is_some_and(|p| !p.transforms.content_patches.is_empty());
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.heading(format!("Content Blocks ({})", blocks.len()));
+    ui.small("− removes OCR selection only; × erases element from page & OCR.");
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button("Reflow by Position")
+            .on_hover_text("Re-sort blocks top-to-bottom, left-to-right")
+            .clicked()
+        {
+            app.reflow_ocr_page_by_position(page_idx);
+        }
+        if ui
+            .add_enabled(has_patches, egui::Button::new("Clear Visual Edits").small())
+            .on_hover_text("Restore original pixels for moved/erased blocks on this page")
+            .clicked()
+        {
+            app.clear_page_content_patches(page_idx);
+        }
+    });
+
+    ui.add_space(4.0);
+    let mut select_req: Option<usize> = None;
+    let mut move_req: Option<(usize, isize)> = None;
+    let mut remove_req: Option<usize> = None;
+    let mut delete_req: Option<usize> = None;
+    let total = blocks.len();
+
+    egui::ScrollArea::vertical()
+        .id_salt("ocr_blocks_list")
+        .max_height(200.0)
+        .show(ui, |ui| {
+            for (idx, text) in blocks {
+                let is_sel = app.selected_ocr_block == Some(idx);
+                let snippet: String = text.replace('\n', " ").chars().take(28).collect();
+                let suffix = if text.chars().count() > 28 { "…" } else { "" };
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(is_sel, format!("#{} {snippet}{suffix}", idx + 1))
+                        .clicked()
+                    {
+                        select_req = Some(idx);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Delete element: erase from page AND remove from OCR (Del)")
+                            .clicked()
+                        {
+                            delete_req = Some(idx);
+                        }
+                        if ui
+                            .small_button("−")
+                            .on_hover_text("Remove selection: keep page image, remove OCR box & text (Backspace)")
+                            .clicked()
+                        {
+                            remove_req = Some(idx);
+                        }
+                        if ui
+                            .add_enabled(idx + 1 < total, egui::Button::new("↓").small())
+                            .clicked()
+                        {
+                            move_req = Some((idx, 1));
+                        }
+                        if ui
+                            .add_enabled(idx > 0, egui::Button::new("↑").small())
+                            .clicked()
+                        {
+                            move_req = Some((idx, -1));
+                        }
+                    });
+                });
+            }
+        });
+
+    if let Some(idx) = select_req {
+        app.selected_ocr_block = Some(idx);
+        app.show_ocr_overlay = true;
+    } else if let Some((idx, delta)) = move_req {
+        app.reorder_ocr_block_flow(page_idx, idx, delta);
+    } else if let Some(idx) = remove_req {
+        app.remove_ocr_selection(page_idx, idx);
+    } else if let Some(idx) = delete_req {
+        app.delete_ocr_element(page_idx, idx);
+    }
+}

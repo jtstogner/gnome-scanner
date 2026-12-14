@@ -1,0 +1,45 @@
+app-id: io.github.gnome_scanner.GnomeScanner
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: gnome-scanner
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --device=all
+  - --share=network
+  - --filesystem=home
+  - --env=PYTHONPATH=/app/share/gnome-scanner/python/src
+
+modules:
+  - name: gnome-scanner
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/gnome-scanner/cargo
+    build-commands:
+      - |
+        mkdir -p .cargo
+        cat > .cargo/config.toml << 'EOF'
+        [source.crates-io]
+        replace-with = "vendored-sources"
+
+        [source.vendored-sources]
+        directory = "vendor"
+        EOF
+      - cargo build --release --offline -p gnome-scanner
+      - install -Dm755 target/release/gnome-scanner /app/bin/gnome-scanner
+      - install -Dm755 packaging/linux/gnome-scanner-setup-ocr /app/bin/gnome-scanner-setup-ocr
+      - mkdir -p /app/share/gnome-scanner/python
+      - cp -r python/pyproject.toml python/src /app/share/gnome-scanner/python/
+      - install -Dm644 packaging/linux/io.github.gnome_scanner.GnomeScanner.desktop /app/share/applications/io.github.gnome_scanner.GnomeScanner.desktop
+      - install -Dm644 packaging/linux/io.github.gnome_scanner.GnomeScanner.metainfo.xml /app/share/metainfo/io.github.gnome_scanner.GnomeScanner.metainfo.xml
+      - install -Dm644 packaging/linux/io.github.gnome_scanner.GnomeScanner.svg /app/share/icons/hicolor/scalable/apps/io.github.gnome_scanner.GnomeScanner.svg
+      - install -Dm644 packaging/linux/io.github.gnome_scanner.GnomeScanner.png /app/share/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeScanner.png
+    sources:
+      - type: dir
+        path: ../..

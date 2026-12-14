@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Installs Docling and the gnome-scanner-ocr worker into a dedicated user venv.
+VENV_DIR="${GNOME_SCANNER_VENV:-$HOME/.local/share/gnome-scanner/venv}"
+
+find_python_project() {
+    local candidates=(
+        "${GNOME_SCANNER_PYTHON_DIR:-}"
+        "/usr/share/gnome-scanner/python"
+        "/usr/local/share/gnome-scanner/python"
+        "/app/share/gnome-scanner/python"
+        "$HOME/.local/share/gnome-scanner/python"
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../python" 2>/dev/null && pwd || true)"
+    )
+    for dir in "${candidates[@]}"; do
+        if [[ -n "$dir" && -f "$dir/pyproject.toml" ]]; then
+            echo "$dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PYTHON_DIR="$(find_python_project || true)"
+if [[ -z "$PYTHON_DIR" ]]; then
+    echo "Error: Could not locate gnome-scanner Python worker directory (pyproject.toml)." >&2
+    exit 1
+fi
+
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    echo "Error: python3 not found in PATH." >&2
+    exit 1
+fi
+
+echo "Creating Docling OCR virtual environment at: $VENV_DIR"
+mkdir -p "$(dirname "$VENV_DIR")"
+"$PYTHON_BIN" -m venv "$VENV_DIR"
+
+"$VENV_DIR/bin/python" -m pip install --upgrade pip wheel setuptools
+"$VENV_DIR/bin/pip" install --upgrade "$PYTHON_DIR"
+
+echo "Verifying worker..."
+"$VENV_DIR/bin/gnome-scanner-ocr" --check
+echo "Done! GNOME Scanner will automatically detect $VENV_DIR/bin/gnome-scanner-ocr."

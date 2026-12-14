@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.gnome_scanner.GnomeScanner</id>
+  <name>GNOME Scanner</name>
+  <summary>Scan documents to PDF, images, and OCR with Docling</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      GNOME Scanner is a Linux document scanning application built with Rust and Python.
+      It supports SANE flatbed and Automatic Document Feeder (ADF) scanners, non-destructive
+      page cleanup, multi-page PDF and image exports, and layout-aware OCR powered by Docling.
+    </p>
+    <ul>
+      <li>Discover USB and network (AirScan / eSCL / WSD) scanners via SANE</li>
+      <li>Multi-page scanning, reordering, rotation, cropping, and document B&amp;W enhancement</li>
+      <li>Export to multi-page PDF, PNG, JPEG, TIFF, or WebP</li>
+      <li>Docling OCR to Markdown, Plain Text, structured JSON, and Searchable PDFs</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.gnome_scanner.GnomeScanner.desktop</launchable>
+  <url type="homepage">https://github.com/gnome-scanner/gnome-scanner</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-14">
+      <description>
+        <p>Initial release with SANE flatbed/ADF scanning, PDF/image export, and Docling OCR.</p>
+      </description>
+    </release>
+  </releases>
+</component>
