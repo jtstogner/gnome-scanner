@@ -26,6 +26,7 @@ jobs:
             libxkbcommon-dev \
             libx11-dev \
             sane-utils \
+            poppler-utils \
             desktop-file-utils \
             appstream
 
