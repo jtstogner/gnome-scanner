@@ -54,6 +54,13 @@ sudo apt-get install -y \
   libxkbcommon-dev libx11-dev sane-utils sane-airscan python3 python3-venv
 ```
 
+### Install via Cargo (crates.io)
+
+```bash
+cargo install gnome-scanner
+gnome-scanner
+```
+
 ### Build & Run
 
 ```bash

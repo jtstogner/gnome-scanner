@@ -1,9 +1,18 @@
 [package]
-name = "scanner-core"
+name = "gnome-scanner-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core SANE scanning, image processing, PDF export, and Docling OCR bridge for GNOME Scanner"
+keywords = ["scanner", "sane", "pdf", "ocr", "docling"]
+categories = ["multimedia::images", "graphics"]
+
+[lib]
+name = "scanner_core"
 
 [dependencies]
 serde.workspace = true

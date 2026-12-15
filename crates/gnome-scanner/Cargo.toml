@@ -4,13 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+description = "Linux desktop document scanner GUI and CLI with PDF, image, and Docling OCR export"
+keywords = ["scanner", "sane", "pdf", "ocr", "gui"]
+categories = ["gui", "command-line-utilities", "multimedia::images"]
 
 [[bin]]
 name = "gnome-scanner"
 path = "src/main.rs"
 
 [dependencies]
-scanner-core = { path = "../scanner-core" }
+scanner-core = { package = "gnome-scanner-core", version = "0.0.2", path = "../scanner-core" }
 eframe.workspace = true
 rfd.workspace = true
 clap.workspace = true

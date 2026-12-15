@@ -11,7 +11,8 @@ edition = "2021"
 rust-version = "1.81"
 license = "MIT"
 authors = ["gnome-scanner contributors"]
-repository = "https://github.com/gnome-scanner/gnome-scanner"
+repository = "https://github.com/jtstogner/gnome-scanner"
+homepage = "https://github.com/jtstogner/gnome-scanner"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
