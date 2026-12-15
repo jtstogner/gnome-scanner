@@ -278,7 +278,7 @@ impl ScannerApp {
         let selected_page = None;
 
         let (devices, selected_device_idx, preferred_device_name, caps, startup_status, has_saved) =
-            if let Some(saved_dev) = settings.last_device.clone() {
+            if let Some(saved_dev) = settings.last_device.clone().filter(ScannerDevice::is_valid) {
                 let name = saved_dev.name.clone();
                 let status = format!("Checking saved scanner ({})...", saved_dev.display_name());
                 let saved_caps = settings.last_capabilities.clone().unwrap_or_default();

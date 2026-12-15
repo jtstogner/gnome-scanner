@@ -27,6 +27,11 @@ pub struct ScannerDevice {
 }
 
 impl ScannerDevice {
+    /// Returns `true` when `name` contains no control characters or UTF-8 replacement characters.
+    pub fn is_valid(&self) -> bool {
+        is_valid_device_name(&self.name)
+    }
+
     /// Returns a human-friendly display label for UI dropdowns.
     pub fn display_name(&self) -> String {
         let vendor = self.vendor.trim();
@@ -193,9 +198,27 @@ fn run_scanimage_with_timeout(args: &[&str], timeout: Duration) -> Result<std::p
     wait_with_timeout(child, timeout)
 }
 
+const DEVICE_RECORD_START: &str = "@@GNOME_SCANNER_DEV@@\t";
+const DEVICE_RECORD_END: &str = "\t@@END@@";
+
+fn is_valid_device_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+}
+
+fn sanitize_device_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '\u{FFFD}')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Discovers connected SANE scanner devices.
 pub fn list_devices(include_video: bool, timeout: Duration) -> Result<Vec<ScannerDevice>> {
-    let output = run_scanimage_with_timeout(&["-f", "%d\t%v\t%m\t%t%n"], timeout)?;
+    let output = run_scanimage_with_timeout(
+        &["-f", "%n@@GNOME_SCANNER_DEV@@\t%d\t%v\t%m\t%t\t@@END@@%n"],
+        timeout,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ScannerError::ScannerCommandFailed(if stderr.is_empty() {
@@ -205,28 +228,65 @@ pub fn list_devices(include_video: bool, timeout: Duration) -> Result<Vec<Scanne
         }));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_device_list(&text, include_video))
+    Ok(parse_device_list_inner(&text, include_video, true))
 }
 
-/// Parses tab-separated output of `scanimage -f "%d\t%v\t%m\t%t%n"`.
+/// Parses tab-separated output of `scanimage -f "%d\t%v\t%m\t%t%n"` (and framed sentinel records).
 pub fn parse_device_list(stdout: &str, include_video: bool) -> Vec<ScannerDevice> {
+    parse_device_list_inner(stdout, include_video, false)
+}
+
+fn parse_device_list_inner(
+    stdout: &str,
+    include_video: bool,
+    require_sentinels: bool,
+) -> Vec<ScannerDevice> {
+    let use_sentinels = require_sentinels || stdout.contains(DEVICE_RECORD_START);
     let mut devices = Vec::new();
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.is_empty() {
-            continue;
-        }
+        let parts: Vec<&str> = if use_sentinels {
+            let Some((_, after_start)) = line.split_once(DEVICE_RECORD_START) else {
+                continue;
+            };
+            let Some((payload, _)) = after_start.split_once(DEVICE_RECORD_END) else {
+                continue;
+            };
+            payload.split('\t').collect()
+        } else {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let raw_parts: Vec<&str> = line.split('\t').collect();
+            if raw_parts.len() < 4
+                || raw_parts.iter().any(|f| {
+                    f.chars()
+                        .any(|c| c == '\0' || c == '\u{FFFD}' || c.is_control())
+                })
+            {
+                continue;
+            }
+            raw_parts
+        };
+
         let name = parts[0].trim().to_string();
-        if name.is_empty() {
+        if !is_valid_device_name(&name) {
             continue;
         }
-        let vendor = parts.get(1).map(|s| s.trim()).unwrap_or("").to_string();
-        let model = parts.get(2).map(|s| s.trim()).unwrap_or("").to_string();
-        let device_type = parts.get(3).map(|s| s.trim()).unwrap_or("").to_string();
+        if devices.iter().any(|d: &ScannerDevice| d.name == name) {
+            continue;
+        }
+        let vendor = parts
+            .get(1)
+            .map(|s| sanitize_device_field(s))
+            .unwrap_or_default();
+        let model = parts
+            .get(2)
+            .map(|s| sanitize_device_field(s))
+            .unwrap_or_default();
+        let device_type = parts
+            .get(3)
+            .map(|s| sanitize_device_field(s))
+            .unwrap_or_default();
 
         let is_video_device = name.starts_with("v4l:")
             || device_type.to_lowercase().contains("video")
@@ -980,5 +1040,41 @@ Options specific to device `test':
             parse_scanimage_progress("scanimage: rounded value of br-x"),
             None
         );
+    }
+
+    #[test]
+    fn ignores_leaked_binary_garbage_in_device_list() {
+        // Simulates a SANE backend writing raw gzip/binary chunks to stdout before framed devices,
+        // including embedded newlines, tabs, control chars, U+FFFD, and no newline before the first record.
+        let framed = concat!(
+            "\u{001f}\u{FFFD}\u{0008}\0\t\u{001b}1\n",
+            "more\tgarbage\u{0007}\u{FFFD}lines\twith\tfour\tcolumns\n",
+            "raw_binary_without_newline@@GNOME_SCANNER_DEV@@\tv4l:/dev/video0\tNoname\tWebcam\tvirtual device\t@@END@@\n",
+            "@@GNOME_SCANNER_DEV@@\tairscan:e0:HP MFP\tHP\tLaserJet Pro MFP\tnetwork scanner\t@@END@@\n",
+        );
+
+        let no_video = parse_device_list(framed, false);
+        assert_eq!(no_video.len(), 1);
+        assert_eq!(no_video[0].name, "airscan:e0:HP MFP");
+        assert!(no_video[0].is_valid());
+
+        let with_video = parse_device_list(framed, true);
+        assert_eq!(with_video.len(), 2);
+        assert_eq!(with_video[0].name, "airscan:e0:HP MFP");
+        assert_eq!(with_video[1].name, "v4l:/dev/video0");
+
+        // Strict sentinel mode (used by list_devices) yields 0 devices when only binary garbage appears.
+        let binary_only = "\u{001f}\u{FFFD}\u{0008}\0garbage\ta\tb\tc\nd\te\tf\tg\n";
+        assert!(parse_device_list_inner(binary_only, true, true).is_empty());
+
+        // Legacy unframed parser rejects control/replacement chars and <4 column garbage lines.
+        let legacy_mixed = concat!(
+            "\u{FFFD}bad\tV\tM\tscanner\n",
+            "short_garbage_line\n",
+            "ok:scanner\tVendor\tModel\tflatbed\n",
+        );
+        let parsed_legacy = parse_device_list(legacy_mixed, false);
+        assert_eq!(parsed_legacy.len(), 1);
+        assert_eq!(parsed_legacy[0].name, "ok:scanner");
     }
 }
