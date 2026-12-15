@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme = "README.md"
 description = "Core SANE scanning, image processing, PDF export, and Docling OCR bridge for GNOME Scanner"
 keywords = ["scanner", "sane", "pdf", "ocr", "docling"]
 categories = ["multimedia::images", "graphics"]
