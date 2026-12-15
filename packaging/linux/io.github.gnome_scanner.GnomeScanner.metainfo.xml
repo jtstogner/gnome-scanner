@@ -22,6 +22,11 @@
   <url type="homepage">https://github.com/gnome-scanner/gnome-scanner</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.0" date="2026-12-15">
+      <description>
+        <p>First beta release featuring GitHub Releases auto-updater, improved auto-crop, clean startup canvas, preview and region scanning, batch PDF splitting, custom scan presets editor, redaction/erase/highlight annotations, 4-corner perspective dewarp, despeckle and bleed-through cleanup, OCR search, CSV/XLSX table export, smart filenames, AES-256 PDF encryption and metadata, print/email, watch folder, and Paperless-ngx upload.</p>
+      </description>
+    </release>
     <release version="0.0.2" date="2026-12-14">
       <description>
         <p>Responsive proxy-cached page editing and cropping, deferred slider persistence during drags, and faster image transform pixel loops.</p>
