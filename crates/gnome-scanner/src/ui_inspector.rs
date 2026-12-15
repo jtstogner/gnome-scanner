@@ -66,7 +66,9 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
     });
     ui.add_space(6.0);
 
-    let mut changed = false;
+    let mut discrete_changed = false;
+    let mut any_slider_dragging = false;
+    let mut any_slider_stopped = false;
     let mut apply_all = false;
     let mut reset_page = false;
 
@@ -86,17 +88,29 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
                 .suffix("°")
                 .text("Deskew"),
         );
-        changed |= deskew_resp.changed();
+        any_slider_dragging |= deskew_resp.dragged();
+        any_slider_stopped |= deskew_resp.drag_stopped();
+        if deskew_resp.changed() && !deskew_resp.dragged() {
+            discrete_changed = true;
+        }
         record_undo_on_release |= deskew_resp.drag_started();
 
         let bright_resp = ui
             .add(egui::Slider::new(&mut page.transforms.brightness, -100..=100).text("Brightness"));
-        changed |= bright_resp.changed();
+        any_slider_dragging |= bright_resp.dragged();
+        any_slider_stopped |= bright_resp.drag_stopped();
+        if bright_resp.changed() && !bright_resp.dragged() {
+            discrete_changed = true;
+        }
         record_undo_on_release |= bright_resp.drag_started();
 
         let contrast_resp = ui
             .add(egui::Slider::new(&mut page.transforms.contrast, -100.0..=100.0).text("Contrast"));
-        changed |= contrast_resp.changed();
+        any_slider_dragging |= contrast_resp.dragged();
+        any_slider_stopped |= contrast_resp.drag_stopped();
+        if contrast_resp.changed() && !contrast_resp.dragged() {
+            discrete_changed = true;
+        }
         record_undo_on_release |= contrast_resp.drag_started();
 
         if ui
@@ -106,12 +120,16 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
             )
             .changed()
         {
-            changed = true;
+            discrete_changed = true;
         }
 
         let sharp_resp =
             ui.add(egui::Slider::new(&mut page.transforms.sharpen, 0.0..=2.0).text("Sharpen"));
-        changed |= sharp_resp.changed();
+        any_slider_dragging |= sharp_resp.dragged();
+        any_slider_stopped |= sharp_resp.drag_stopped();
+        if sharp_resp.changed() && !sharp_resp.dragged() {
+            discrete_changed = true;
+        }
         record_undo_on_release |= sharp_resp.drag_started();
 
         ui.add_space(8.0);
@@ -127,7 +145,7 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
         ui.radio_value(&mut mode_kind, 2, "Document Black & White");
 
         if mode_kind != prev_kind {
-            changed = true;
+            discrete_changed = true;
             page.transforms.filter = match mode_kind {
                 1 => ColorFilter::Grayscale,
                 2 => ColorFilter::DocumentBw { threshold: 150 },
@@ -140,8 +158,12 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
             let th_resp = ui.add(egui::Slider::new(&mut t, 40..=220).text("B&W Threshold"));
             if th_resp.changed() {
                 *threshold = t as u8;
-                changed = true;
+                if !th_resp.dragged() {
+                    discrete_changed = true;
+                }
             }
+            any_slider_dragging |= th_resp.dragged();
+            any_slider_stopped |= th_resp.drag_stopped();
             record_undo_on_release |= th_resp.drag_started();
         }
 
@@ -157,7 +179,18 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
         let r_left = ui.add(egui::Slider::new(&mut left_pct, 0.0..=45.0).text("Left %"));
         let r_right = ui.add(egui::Slider::new(&mut right_pct, 0.0..=45.0).text("Right %"));
 
-        if r_top.changed() || r_bot.changed() || r_left.changed() || r_right.changed() {
+        let crop_dragged =
+            r_top.dragged() || r_bot.dragged() || r_left.dragged() || r_right.dragged();
+        let crop_stopped = r_top.drag_stopped()
+            || r_bot.drag_stopped()
+            || r_left.drag_stopped()
+            || r_right.drag_stopped();
+        let crop_changed =
+            r_top.changed() || r_bot.changed() || r_left.changed() || r_right.changed();
+
+        any_slider_dragging |= crop_dragged;
+        any_slider_stopped |= crop_stopped;
+        if crop_changed {
             page.transforms.crop = CropRect {
                 left: left_pct / 100.0,
                 top: top_pct / 100.0,
@@ -165,7 +198,9 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
                 bottom: bottom_pct / 100.0,
             }
             .clamped();
-            changed = true;
+            if !crop_dragged {
+                discrete_changed = true;
+            }
         }
         record_undo_on_release |= r_top.drag_started()
             || r_bot.drag_started()
@@ -182,6 +217,8 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
             }
         });
     }
+
+    app.is_dragging_slider = any_slider_dragging;
 
     if record_undo_on_release {
         if let Some(prev_t) = snapshot_before {
@@ -208,13 +245,13 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
         if let Some(p) = app.session.pages_mut().get_mut(page_idx) {
             p.transforms = PageTransforms::default();
         }
-        changed = true;
+        discrete_changed = true;
     }
     if apply_all {
         app.session.apply_transforms_to_all(page_idx);
-        changed = true;
+        discrete_changed = true;
     }
-    if changed {
+    if discrete_changed || any_slider_stopped {
         let _ = app.session.save_manifest();
         app.invalidate_ocr();
     }

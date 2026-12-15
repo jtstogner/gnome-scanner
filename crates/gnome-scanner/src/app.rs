@@ -1,7 +1,7 @@
 use crate::theme::{accent_color, apply_adwaita_theme};
 use crate::{ui_canvas, ui_inspector, ui_sidebar};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use image::{DynamicImage, GenericImageView};
+use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use scanner_core::{
     apply_rotation_and_deskew, check_worker, default_scan_presets, detect_auto_crop,
     estimate_skew_angle, export_docx_from_markdown, export_html, export_image, export_json,
@@ -10,14 +10,19 @@ use scanner_core::{
     save_settings, scan_adf_batch_cancellable, scan_single_cancellable, suggest_export_filename,
     AppSettings, ColorFilter, ContentPatch, DocumentSession, ImageExportFormat, OcrEngine,
     OcrRequestOptions, OcrResult, PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage,
-    ScanJobConfig, ScanPreset, ScannerCapabilities, ScannerDevice, ScannerError, WorkerStatus,
+    Rotation, ScanJobConfig, ScanPreset, ScannerCapabilities, ScannerDevice, ScannerError,
+    WorkerStatus,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const PREVIEW_MAX_DIM: u32 = 1800;
+const DRAFT_MAX_DIM: u32 = 900;
+const THUMB_PROXY_MAX_DIM: u32 = 220;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InspectorTab {
@@ -113,6 +118,7 @@ pub struct ScannerApp {
     // Interactive canvas tools
     pub(crate) crop_mode: bool,
     pub(crate) active_crop_handle: Option<CropHandle>,
+    pub(crate) is_dragging_slider: bool,
     pub(crate) show_ocr_overlay: bool,
     pub(crate) selected_ocr_block: Option<usize>,
     pub(crate) dragging_ocr_block: Option<(usize, egui::Vec2)>,
@@ -179,10 +185,12 @@ pub struct ScannerApp {
     pub(crate) progress_fraction: Option<f32>,
     pub(crate) error_banner: Option<String>,
 
-    // Texture cache
+    // Texture & decoded proxy cache
     pub(crate) app_icon_tex: Option<TextureHandle>,
-    preview_cache: Option<(String, PageTransforms, TextureHandle, [u32; 2])>,
-    uncropped_cache: Option<(String, PageTransforms, TextureHandle, [u32; 2])>,
+    preview_source_cache: Option<(String, DynamicImage, DynamicImage)>,
+    thumb_source_cache: HashMap<String, DynamicImage>,
+    preview_cache: Option<(String, PageTransforms, bool, TextureHandle, [u32; 2])>,
+    uncropped_cache: Option<(String, PageTransforms, bool, TextureHandle, [u32; 2])>,
     thumb_cache: HashMap<String, (PageTransforms, TextureHandle)>,
     demo_capture_state: Option<DemoCaptureState>,
 }
@@ -276,6 +284,7 @@ impl ScannerApp {
             zoom: 1.0,
             crop_mode: false,
             active_crop_handle: None,
+            is_dragging_slider: false,
             show_ocr_overlay: false,
             selected_ocr_block: None,
             dragging_ocr_block: None,
@@ -330,6 +339,8 @@ impl ScannerApp {
             progress_fraction: None,
             error_banner: None,
             app_icon_tex,
+            preview_source_cache: None,
+            thumb_source_cache: HashMap::new(),
             preview_cache: None,
             uncropped_cache: None,
             thumb_cache: HashMap::new(),
@@ -822,14 +833,18 @@ impl ScannerApp {
         let Some(page) = self.session.pages().get(page_idx).cloned() else {
             return;
         };
-        let Ok(raw) = image::open(&page.source_path) else {
-            return;
+        let angle = {
+            let Some((preview_proxy, _draft_proxy)) =
+                self.ensure_preview_sources(&page.id, &page.source_path)
+            else {
+                return;
+            };
+            // Estimate angle on 90-deg rotated image without existing deskew.
+            let mut base_t = page.transforms.clone();
+            base_t.deskew_degrees = 0.0;
+            let base_img = apply_rotation_and_deskew(preview_proxy, &base_t);
+            estimate_skew_angle(&base_img)
         };
-        // Estimate angle on 90-deg rotated image without existing deskew.
-        let mut base_t = page.transforms.clone();
-        base_t.deskew_degrees = 0.0;
-        let base_img = apply_rotation_and_deskew(&raw, &base_t);
-        let angle = estimate_skew_angle(&base_img);
         self.session.record_undo_point();
         if let Some(p) = self.session.pages_mut().get_mut(page_idx) {
             p.transforms.deskew_degrees = angle;
@@ -847,11 +862,15 @@ impl ScannerApp {
         let Some(page) = self.session.pages().get(page_idx).cloned() else {
             return;
         };
-        let Ok(raw) = image::open(&page.source_path) else {
-            return;
+        let crop = {
+            let Some((preview_proxy, _draft_proxy)) =
+                self.ensure_preview_sources(&page.id, &page.source_path)
+            else {
+                return;
+            };
+            let base_img = apply_rotation_and_deskew(preview_proxy, &page.transforms);
+            detect_auto_crop(&base_img)
         };
-        let base_img = apply_rotation_and_deskew(&raw, &page.transforms);
-        let crop = detect_auto_crop(&base_img);
         self.session.record_undo_point();
         if let Some(p) = self.session.pages_mut().get_mut(page_idx) {
             p.transforms.crop = crop;
@@ -1770,28 +1789,102 @@ impl ScannerApp {
         }
     }
 
+    pub(crate) fn is_editing_interactively(&self) -> bool {
+        self.active_crop_handle.is_some() || self.is_dragging_slider
+    }
+
+    fn ensure_preview_sources(
+        &mut self,
+        page_id: &str,
+        source_path: &Path,
+    ) -> Option<(&DynamicImage, &DynamicImage)> {
+        let hit = self
+            .preview_source_cache
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == page_id);
+        if !hit {
+            let raw = image::open(source_path).ok()?;
+            let (w, h) = raw.dimensions();
+            let preview_proxy = if w > PREVIEW_MAX_DIM || h > PREVIEW_MAX_DIM {
+                raw.resize(PREVIEW_MAX_DIM, PREVIEW_MAX_DIM, FilterType::Triangle)
+            } else {
+                raw
+            };
+            let draft_proxy = resize_proxy_if_needed(&preview_proxy, DRAFT_MAX_DIM);
+            if !self.thumb_source_cache.contains_key(page_id) {
+                let thumb_proxy = resize_proxy_if_needed(&draft_proxy, THUMB_PROXY_MAX_DIM);
+                self.thumb_source_cache
+                    .insert(page_id.to_string(), thumb_proxy);
+            }
+            self.preview_source_cache = Some((page_id.to_string(), preview_proxy, draft_proxy));
+        }
+        let (_, ref preview_proxy, ref draft_proxy) = self.preview_source_cache.as_ref()?;
+        Some((preview_proxy, draft_proxy))
+    }
+
+    fn ensure_thumb_source(&mut self, page_id: &str, source_path: &Path) -> Option<&DynamicImage> {
+        if !self.thumb_source_cache.contains_key(page_id) {
+            let thumb_proxy = if let Some((id, _, draft_proxy)) = &self.preview_source_cache {
+                if id == page_id {
+                    resize_proxy_if_needed(draft_proxy, THUMB_PROXY_MAX_DIM)
+                } else {
+                    let raw = image::open(source_path).ok()?;
+                    resize_proxy_if_needed(&raw, THUMB_PROXY_MAX_DIM)
+                }
+            } else {
+                let raw = image::open(source_path).ok()?;
+                resize_proxy_if_needed(&raw, THUMB_PROXY_MAX_DIM)
+            };
+            self.thumb_source_cache
+                .insert(page_id.to_string(), thumb_proxy);
+        }
+        self.thumb_source_cache.get(page_id)
+    }
+
     pub(crate) fn ensure_preview_texture(
         &mut self,
         ctx: &egui::Context,
         page_idx: usize,
     ) -> Option<(TextureHandle, [u32; 2])> {
         let page = self.session.pages().get(page_idx)?.clone();
-        if let Some((ref cached_id, ref cached_t, ref handle, dims)) = self.preview_cache {
-            if cached_id == &page.id && cached_t == &page.transforms {
+        let want_draft = self.is_editing_interactively();
+        if let Some((ref cached_id, ref cached_t, cached_draft, ref handle, dims)) =
+            self.preview_cache
+        {
+            if cached_id == &page.id
+                && cached_t == &page.transforms
+                && (!cached_draft || want_draft)
+            {
                 return Some((handle.clone(), dims));
             }
         }
 
-        let rendered = self.session.render_page(page_idx).ok()?;
-        let (w, h) = rendered.dimensions();
+        let (stable_dims, rendered) = {
+            let (preview_proxy, draft_proxy) =
+                self.ensure_preview_sources(&page.id, &page.source_path)?;
+            let stable_dims = proxy_output_dimensions(preview_proxy, &page.transforms, true);
+            let src = if want_draft {
+                draft_proxy
+            } else {
+                preview_proxy
+            };
+            let rendered = scanner_core::apply_transforms(src, &page.transforms);
+            (stable_dims, rendered)
+        };
         let color_img = dynamic_to_color_image(&rendered);
         let handle = ctx.load_texture(
             format!("preview_{}", page.id),
             color_img,
             TextureOptions::LINEAR,
         );
-        self.preview_cache = Some((page.id, page.transforms, handle.clone(), [w, h]));
-        Some((handle, [w, h]))
+        self.preview_cache = Some((
+            page.id,
+            page.transforms,
+            want_draft,
+            handle.clone(),
+            stable_dims,
+        ));
+        Some((handle, stable_dims))
     }
 
     /// Texture without crop applied, used when `crop_mode` is active so user sees full image + crop handles.
@@ -1803,24 +1896,42 @@ impl ScannerApp {
         let page = self.session.pages().get(page_idx)?.clone();
         let mut uncropped_t = page.transforms.clone();
         uncropped_t.crop = Default::default();
+        let want_draft = self.is_editing_interactively();
 
-        if let Some((ref cached_id, ref cached_t, ref handle, dims)) = self.uncropped_cache {
-            if cached_id == &page.id && cached_t == &uncropped_t {
+        if let Some((ref cached_id, ref cached_t, cached_draft, ref handle, dims)) =
+            self.uncropped_cache
+        {
+            if cached_id == &page.id && cached_t == &uncropped_t && (!cached_draft || want_draft) {
                 return Some((handle.clone(), dims));
             }
         }
 
-        let raw = image::open(&page.source_path).ok()?;
-        let rendered = scanner_core::apply_transforms(&raw, &uncropped_t);
-        let (w, h) = rendered.dimensions();
+        let (stable_dims, rendered) = {
+            let (preview_proxy, draft_proxy) =
+                self.ensure_preview_sources(&page.id, &page.source_path)?;
+            let stable_dims = proxy_output_dimensions(preview_proxy, &uncropped_t, false);
+            let src = if want_draft {
+                draft_proxy
+            } else {
+                preview_proxy
+            };
+            let rendered = scanner_core::apply_transforms(src, &uncropped_t);
+            (stable_dims, rendered)
+        };
         let color_img = dynamic_to_color_image(&rendered);
         let handle = ctx.load_texture(
             format!("uncrop_{}", page.id),
             color_img,
             TextureOptions::LINEAR,
         );
-        self.uncropped_cache = Some((page.id, uncropped_t, handle.clone(), [w, h]));
-        Some((handle, [w, h]))
+        self.uncropped_cache = Some((
+            page.id,
+            uncropped_t,
+            want_draft,
+            handle.clone(),
+            stable_dims,
+        ));
+        Some((handle, stable_dims))
     }
 
     pub(crate) fn ensure_thumb_texture(
@@ -1830,13 +1941,16 @@ impl ScannerApp {
     ) -> Option<TextureHandle> {
         let page = self.session.pages().get(page_idx)?.clone();
         if let Some((cached_t, handle)) = self.thumb_cache.get(&page.id) {
-            if cached_t == &page.transforms {
+            if cached_t == &page.transforms || self.is_editing_interactively() {
                 return Some(handle.clone());
             }
         }
 
-        let rendered = self.session.render_page(page_idx).ok()?;
-        let thumb = generate_thumbnail(&rendered, 140);
+        let thumb = {
+            let thumb_src = self.ensure_thumb_source(&page.id, &page.source_path)?;
+            let rendered = scanner_core::apply_transforms(thumb_src, &page.transforms);
+            generate_thumbnail(&rendered, 140)
+        };
         let color_img = dynamic_to_color_image(&thumb);
         let handle = ctx.load_texture(
             format!("thumb_{}", page.id),
@@ -1850,9 +1964,19 @@ impl ScannerApp {
 
     pub(crate) fn remove_thumb_from_cache(&mut self, id: &str) {
         self.thumb_cache.remove(id);
+        self.thumb_source_cache.remove(id);
+        if self
+            .preview_source_cache
+            .as_ref()
+            .is_some_and(|(cid, _, _)| cid == id)
+        {
+            self.preview_source_cache = None;
+        }
     }
 
     pub(crate) fn clear_texture_caches(&mut self) {
+        self.preview_source_cache = None;
+        self.thumb_source_cache.clear();
         self.preview_cache = None;
         self.uncropped_cache = None;
         self.thumb_cache.clear();
@@ -2368,6 +2492,7 @@ impl eframe::App for ScannerApp {
         self.render_top_toolbar(ctx);
         self.render_status_bar(ctx);
         ui_sidebar::render(self, ctx);
+        self.is_dragging_slider = false;
         ui_inspector::render(self, ctx);
         ui_canvas::render(self, ctx);
         self.handle_dropped_files(ctx);
@@ -2388,8 +2513,54 @@ impl eframe::App for ScannerApp {
     }
 }
 
+fn resize_proxy_if_needed(img: &DynamicImage, max_dim: u32) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    if w > max_dim || h > max_dim {
+        img.resize(max_dim, max_dim, FilterType::Triangle)
+    } else {
+        img.clone()
+    }
+}
+
+fn proxy_output_dimensions(
+    src: &DynamicImage,
+    transforms: &PageTransforms,
+    include_crop: bool,
+) -> [u32; 2] {
+    let (sw, sh) = src.dimensions();
+    let (rw, rh) = match transforms.rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (sw, sh),
+        Rotation::Deg90 | Rotation::Deg270 => (sh, sw),
+    };
+    if !include_crop {
+        return [rw.max(1), rh.max(1)];
+    }
+    let crop = transforms.crop.clamped();
+    if crop.is_identity() {
+        return [rw.max(1), rh.max(1)];
+    }
+    let x = ((crop.left * rw as f32).round() as u32).min(rw.saturating_sub(1));
+    let y = ((crop.top * rh as f32).round() as u32).min(rh.saturating_sub(1));
+    let right_px = (crop.right * rw as f32).round() as u32;
+    let bottom_px = (crop.bottom * rh as f32).round() as u32;
+    let cw = rw.saturating_sub(x).saturating_sub(right_px).max(1);
+    let ch = rh.saturating_sub(y).saturating_sub(bottom_px).max(1);
+    [cw, ch]
+}
+
 fn dynamic_to_color_image(img: &DynamicImage) -> ColorImage {
-    let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw())
+        }
+        DynamicImage::ImageRgba8(rgba) => ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        ),
+        _ => {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+        }
+    }
 }

@@ -405,9 +405,13 @@ pub fn rotate_arbitrary(img: &DynamicImage, degrees: f32) -> DynamicImage {
     let mut out = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
     let max_x = (w - 1) as i32;
     let max_y = (h - 1) as i32;
+    let src_raw = rgb.as_raw();
+    let dst_raw = out.as_mut();
+    let stride = w as usize * 3;
 
     for y in 0..h {
         let dy = y as f32 - cy;
+        let row_dst_off = y as usize * stride;
         for x in 0..w {
             let dx = x as f32 - cx;
             // Inverse mapping for clockwise screen rotation
@@ -424,20 +428,21 @@ pub fn rotate_arbitrary(img: &DynamicImage, degrees: f32) -> DynamicImage {
             let y1 = (y0 + 1).min(h - 1);
             let fx = sx - x0 as f32;
             let fy = sy - y0 as f32;
+            let inv_fx = 1.0 - fx;
+            let inv_fy = 1.0 - fy;
 
-            let p00 = rgb.get_pixel(x0, y0).0;
-            let p10 = rgb.get_pixel(x1, y0).0;
-            let p01 = rgb.get_pixel(x0, y1).0;
-            let p11 = rgb.get_pixel(x1, y1).0;
+            let i00 = y0 as usize * stride + x0 as usize * 3;
+            let i10 = y0 as usize * stride + x1 as usize * 3;
+            let i01 = y1 as usize * stride + x0 as usize * 3;
+            let i11 = y1 as usize * stride + x1 as usize * 3;
+            let dst_off = row_dst_off + x as usize * 3;
 
-            let mut dst = [0u8; 3];
             for c in 0..3 {
-                let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
-                let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
-                let val = top * (1.0 - fy) + bot * fy;
-                dst[c] = val.round().clamp(0.0, 255.0) as u8;
+                let top = f32::from(src_raw[i00 + c]) * inv_fx + f32::from(src_raw[i10 + c]) * fx;
+                let bot = f32::from(src_raw[i01 + c]) * inv_fx + f32::from(src_raw[i11 + c]) * fx;
+                let val = top * inv_fy + bot * fy;
+                dst_raw[dst_off + c] = val.round().clamp(0.0, 255.0) as u8;
             }
-            out.put_pixel(x, y, Rgb(dst));
         }
     }
 
@@ -634,7 +639,7 @@ fn luma(rgb: &Rgb<u8>) -> u8 {
 }
 
 fn apply_auto_contrast(img: &DynamicImage) -> DynamicImage {
-    let rgb = img.to_rgb8();
+    let mut rgb = img.to_rgb8();
     let mut hist = [0u64; 256];
     let total = (rgb.width() as u64) * (rgb.height() as u64);
     if total == 0 {
@@ -673,23 +678,26 @@ fn apply_auto_contrast(img: &DynamicImage) -> DynamicImage {
     }
 
     let span = f32::from(high - low);
-    let mut out = RgbImage::new(rgb.width(), rgb.height());
-    for (x, y, px) in rgb.enumerate_pixels() {
-        let map = |c: u8| -> u8 {
-            let norm = (f32::from(c) - f32::from(low)) / span;
-            (norm * 255.0).round().clamp(0.0, 255.0) as u8
-        };
-        out.put_pixel(x, y, Rgb([map(px[0]), map(px[1]), map(px[2])]));
+    let mut lut = [0u8; 256];
+    for (c, entry) in lut.iter_mut().enumerate() {
+        let norm = (c as f32 - f32::from(low)) / span;
+        *entry = (norm * 255.0).round().clamp(0.0, 255.0) as u8;
     }
-    DynamicImage::ImageRgb8(out)
+
+    for byte in rgb.as_mut() {
+        *byte = lut[usize::from(*byte)];
+    }
+    DynamicImage::ImageRgb8(rgb)
 }
 
 fn apply_document_bw(img: &DynamicImage, threshold: u8) -> DynamicImage {
     let gray = img.to_luma8();
     let mut out = RgbImage::new(gray.width(), gray.height());
-    for (x, y, px) in gray.enumerate_pixels() {
-        let v = if px[0] >= threshold { 255 } else { 0 };
-        out.put_pixel(x, y, Rgb([v, v, v]));
+    for (&l, dst) in gray.as_raw().iter().zip(out.as_mut().chunks_exact_mut(3)) {
+        let v = if l >= threshold { 255 } else { 0 };
+        dst[0] = v;
+        dst[1] = v;
+        dst[2] = v;
     }
     DynamicImage::ImageRgb8(out)
 }
