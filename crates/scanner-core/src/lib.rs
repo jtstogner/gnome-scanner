@@ -2,10 +2,12 @@ pub mod config;
 pub mod document;
 pub mod error;
 pub mod imaging;
+pub mod integrations;
 pub mod ocr;
 pub mod pdf_export;
 pub mod pdf_import;
 pub mod scanner;
+pub mod updater;
 
 pub use config::{
     default_scan_presets, load_settings, save_settings, settings_path, suggest_export_filename,
@@ -14,16 +16,22 @@ pub use config::{
 pub use document::{DocumentSession, ScannedPage};
 pub use error::{Result, ScannerError};
 pub use imaging::{
-    apply_content_patches, apply_rotation_and_deskew, apply_transforms, detect_auto_crop,
+    apply_annotations, apply_bleed_through, apply_content_patches, apply_despeckle,
+    apply_perspective_dewarp, apply_rotation_and_deskew, apply_transforms, detect_auto_crop,
     estimate_skew_angle, export_image, generate_thumbnail, is_blank_page, non_white_ink_ratio,
-    rotate_arbitrary, ColorFilter, ContentPatch, CropRect, ImageExportFormat, PageTransforms,
-    Rotation,
+    rotate_arbitrary, AnnotationKind, ColorFilter, ContentPatch, CropRect, ImageExportFormat,
+    PageAnnotation, PageTransforms, PerspectiveQuad, Rotation,
+};
+pub use integrations::{
+    compose_email_with_attachment, export_to_watch_folder, list_printers,
+    normalize_paperless_endpoint, print_pdf, upload_to_paperless_ngx,
 };
 pub use ocr::{
     check_worker, export_docx_from_markdown, export_html, export_json, export_markdown,
-    export_plain_text, resolve_setup_ocr_script, run_ocr, run_ocr_cancellable,
+    export_plain_text, export_tables_csv, export_tables_xlsx, extract_markdown_tables,
+    infer_smart_metadata_from_ocr, resolve_setup_ocr_script, run_ocr, run_ocr_cancellable,
     run_setup_ocr_script, OcrEngine, OcrPage, OcrProgress, OcrRequestOptions, OcrResult,
-    OcrTextBlock, WorkerStatus,
+    OcrTextBlock, SmartMetadata, WorkerStatus,
 };
 pub use pdf_export::{
     export_pdf, export_searchable_pdf, PdfExportOptions, PdfPageSize, RenderedPage,
@@ -33,5 +41,12 @@ pub use scanner::{
     build_scan_args, list_devices, parse_capabilities, parse_device_list, parse_scanimage_progress,
     probe_capabilities, scan_adf_batch, scan_adf_batch_cancellable, scan_adf_batch_with_progress,
     scan_single, scan_single_cancellable, scan_single_with_progress, ScanJobConfig, ScanProgress,
-    ScannerCapabilities, ScannerDevice,
+    ScanRegionMm, ScannerCapabilities, ScannerDevice,
+};
+pub use updater::{
+    atomic_replace_executable, check_for_updates, compute_file_sha256, detect_install_method,
+    download_and_apply_update, fetch_latest_release, is_newer_version, parse_sha256_sums,
+    parse_version, select_release_asset, target_github_repo, verify_file_checksum, InstallMethod,
+    ReleaseAsset, ReleaseInfo, UpdateCheckResult, UpdateInstallOutcome, CURRENT_VERSION,
+    DEFAULT_GITHUB_REPO,
 };

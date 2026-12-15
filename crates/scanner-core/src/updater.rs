@@ -1,0 +1,834 @@
+use crate::error::{Result, ScannerError};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const DEFAULT_GITHUB_REPO: &str = "jtstogner/gnome-scanner";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Detected installation packaging method on the local Linux system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMethod {
+    AppImage,
+    StandaloneBinary,
+    DebianPackage,
+    RpmPackage,
+    Flatpak,
+}
+
+impl InstallMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AppImage => "AppImage",
+            Self::StandaloneBinary => "Standalone / Cargo / Tarball Binary",
+            Self::DebianPackage => "Debian / Ubuntu (.deb)",
+            Self::RpmPackage => "Fedora / RHEL (.rpm)",
+            Self::Flatpak => "Flatpak",
+        }
+    }
+
+    pub fn supports_in_place_update(self) -> bool {
+        matches!(self, Self::AppImage | Self::StandaloneBinary)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    pub version: String,
+    pub html_url: String,
+    pub body: String,
+    pub published_at: Option<String>,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest: ReleaseInfo,
+    pub update_available: bool,
+    pub install_method: InstallMethod,
+    pub recommended_asset: Option<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInstallOutcome {
+    pub version: String,
+    pub installed_in_place: bool,
+    pub target_path: PathBuf,
+    pub message: String,
+    pub restart_executable: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleasePayload {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+/// Returns the GitHub `owner/repo` queried for updates (`GNOME_SCANNER_UPDATE_REPO` override allowed).
+pub fn target_github_repo() -> String {
+    if let Ok(custom) = std::env::var("GNOME_SCANNER_UPDATE_REPO") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    DEFAULT_GITHUB_REPO.to_string()
+}
+
+/// Parses a version string or tag (e.g., `"v0.0.3"` or `"0.0.3"`) as SemVer.
+pub fn parse_version(tag: &str) -> Result<semver::Version> {
+    let cleaned = tag.trim().trim_start_matches(['v', 'V']);
+    semver::Version::parse(cleaned).map_err(|err| {
+        ScannerError::UpdateFailed(format!("Invalid semantic version '{tag}': {err}"))
+    })
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
+    Ok(parse_version(candidate)? > parse_version(current)?)
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    tempfile::NamedTempFile::new_in(dir).is_ok()
+}
+
+/// Infers how this executable was installed so updates pick the matching GitHub Release artifact.
+pub fn detect_install_method() -> InstallMethod {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return InstallMethod::AppImage;
+    }
+    if std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists() {
+        return InstallMethod::Flatpak;
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if is_dir_writable(parent) {
+                return InstallMethod::StandaloneBinary;
+            }
+        }
+    }
+
+    if Path::new("/usr/bin/dpkg").exists() {
+        return InstallMethod::DebianPackage;
+    }
+    if Path::new("/usr/bin/rpm").exists() {
+        return InstallMethod::RpmPackage;
+    }
+
+    InstallMethod::StandaloneBinary
+}
+
+/// Selects the best matching release asset for `method` and `arch` (`std::env::consts::ARCH`).
+pub fn select_release_asset(
+    assets: &[ReleaseAsset],
+    method: InstallMethod,
+    arch: &str,
+) -> Option<ReleaseAsset> {
+    let arch_lower = arch.to_ascii_lowercase();
+    let deb_arch = match arch_lower.as_str() {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+
+    match method {
+        InstallMethod::AppImage => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".appimage") && n.contains(&arch_lower)
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+            })
+            .cloned(),
+        InstallMethod::StandaloneBinary => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".tar.gz") && n.contains(&arch_lower)
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".tar.gz"))
+            })
+            .or_else(|| {
+                if arch_lower == "x86_64" {
+                    assets.iter().find(|a| a.name == "gnome-scanner")
+                } else {
+                    None
+                }
+            })
+            .cloned(),
+        InstallMethod::DebianPackage => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".deb") && n.contains(deb_arch)
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
+            })
+            .cloned(),
+        InstallMethod::RpmPackage => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".rpm") && n.contains(&arch_lower)
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".rpm"))
+            })
+            .cloned(),
+        InstallMethod::Flatpak => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".flatpak") && n.contains(&arch_lower)
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".flatpak"))
+            })
+            .cloned(),
+    }
+}
+
+/// Parses a `SHA256SUMS.txt` file into a map of `filename -> lowercase hex digest`.
+pub fn parse_sha256_sums(contents: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let clean_name = raw_name.trim_start_matches('*');
+        let basename = Path::new(clean_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(clean_name);
+        map.insert(basename.to_string(), hash.to_ascii_lowercase());
+    }
+    map
+}
+
+/// Computes the lowercase hex SHA-256 digest of a file.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Verifies that `path` matches `expected_hex` (case-insensitive SHA-256).
+pub fn verify_file_checksum(path: &Path, expected_hex: &str) -> Result<()> {
+    let actual = compute_file_sha256(path)?;
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if actual != expected {
+        return Err(ScannerError::UpdateFailed(format!(
+            "SHA-256 checksum mismatch for {}: expected {expected}, got {actual}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn http_get_text(url: &str, is_github_api: bool) -> Result<String> {
+    let ua = format!("gnome-scanner/{CURRENT_VERSION}");
+    if let Some(curl) = find_in_path("curl") {
+        let mut cmd = Command::new(curl);
+        cmd.args(["-fsSL", "--connect-timeout", "10", "--max-time", "30", "-H"])
+            .arg(format!("User-Agent: {ua}"));
+        if is_github_api {
+            cmd.args(["-H", "Accept: application/vnd.github+json"]);
+        }
+        let output = cmd.arg(url).output()?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout).map_err(|e| {
+                ScannerError::UpdateFailed(format!("Invalid UTF-8 response from {url}: {e}"))
+            });
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(ScannerError::UpdateFailed(if stderr.is_empty() {
+            format!("HTTP request to {url} failed ({})", output.status)
+        } else {
+            stderr
+        }));
+    }
+
+    if let Some(wget) = find_in_path("wget") {
+        let mut cmd = Command::new(wget);
+        cmd.args(["-qO-", "--timeout=30", "--header"])
+            .arg(format!("User-Agent: {ua}"));
+        if is_github_api {
+            cmd.args(["--header", "Accept: application/vnd.github+json"]);
+        }
+        let output = cmd.arg(url).output()?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout).map_err(|e| {
+                ScannerError::UpdateFailed(format!("Invalid UTF-8 response from {url}: {e}"))
+            });
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(ScannerError::UpdateFailed(if stderr.is_empty() {
+            format!("HTTP request to {url} failed ({})", output.status)
+        } else {
+            stderr
+        }));
+    }
+
+    Err(ScannerError::UpdateFailed(
+        "Neither 'curl' nor 'wget' was found in PATH to check for updates.".to_string(),
+    ))
+}
+
+fn http_download_file(url: &str, dest: &Path) -> Result<()> {
+    let ua = format!("gnome-scanner/{CURRENT_VERSION}");
+    if let Some(curl) = find_in_path("curl") {
+        let output = Command::new(curl)
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "300",
+                "-H",
+            ])
+            .arg(format!("User-Agent: {ua}"))
+            .arg("-o")
+            .arg(dest)
+            .arg(url)
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(ScannerError::UpdateFailed(if stderr.is_empty() {
+            format!("Download from {url} failed ({})", output.status)
+        } else {
+            stderr
+        }));
+    }
+
+    if let Some(wget) = find_in_path("wget") {
+        let output = Command::new(wget)
+            .args(["-q", "--timeout=300", "--header"])
+            .arg(format!("User-Agent: {ua}"))
+            .arg("-O")
+            .arg(dest)
+            .arg(url)
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(ScannerError::UpdateFailed(if stderr.is_empty() {
+            format!("Download from {url} failed ({})", output.status)
+        } else {
+            stderr
+        }));
+    }
+
+    Err(ScannerError::UpdateFailed(
+        "Neither 'curl' nor 'wget' was found in PATH to download updates.".to_string(),
+    ))
+}
+
+/// Queries the GitHub Releases API for the latest published release of `repo`.
+pub fn fetch_latest_release(repo: &str) -> Result<ReleaseInfo> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let raw = http_get_text(&url, true)?;
+    let payload: GithubReleasePayload = serde_json::from_str(&raw).map_err(|err| {
+        ScannerError::UpdateFailed(format!("Failed to parse GitHub Releases JSON: {err}"))
+    })?;
+    let parsed = parse_version(&payload.tag_name)?;
+    Ok(ReleaseInfo {
+        tag_name: payload.tag_name,
+        version: parsed.to_string(),
+        html_url: if payload.html_url.is_empty() {
+            format!("https://github.com/{repo}/releases")
+        } else {
+            payload.html_url
+        },
+        body: payload.body.unwrap_or_default(),
+        published_at: payload.published_at,
+        assets: payload.assets,
+    })
+}
+
+/// Checks GitHub Releases for updates relative to `current_version`.
+pub fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult> {
+    let repo = target_github_repo();
+    let latest = fetch_latest_release(&repo)?;
+    let update_available = is_newer_version(current_version, &latest.version)?;
+    let install_method = detect_install_method();
+    let recommended_asset =
+        select_release_asset(&latest.assets, install_method, std::env::consts::ARCH);
+
+    Ok(UpdateCheckResult {
+        current_version: parse_version(current_version)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| current_version.to_string()),
+        latest,
+        update_available,
+        install_method,
+        recommended_asset,
+    })
+}
+
+/// Replaces `target_exe` with `staged_src` via a sibling temp file and atomic rename, setting `0755`.
+pub fn atomic_replace_executable(staged_src: &Path, target_exe: &Path) -> Result<()> {
+    let parent = target_exe.parent().ok_or_else(|| {
+        ScannerError::UpdateFailed(format!(
+            "Target path '{}' has no parent directory",
+            target_exe.display()
+        ))
+    })?;
+    let file_name = target_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gnome-scanner");
+    let sibling_tmp = parent.join(format!(".{file_name}.update.tmp"));
+
+    fs::copy(staged_src, &sibling_tmp)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&sibling_tmp, perms)?;
+    }
+
+    if let Err(err) = fs::rename(&sibling_tmp, target_exe) {
+        let _ = fs::remove_file(&sibling_tmp);
+        return Err(ScannerError::UpdateFailed(format!(
+            "Failed to replace '{}': {err}",
+            target_exe.display()
+        )));
+    }
+    Ok(())
+}
+
+fn find_extracted_file(root: &Path, suffix: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(s) = path.to_str() {
+                if s.ends_with(suffix) {
+                    return Some(path);
+                }
+            }
+        } else if path.is_dir() {
+            if let Some(found) = find_extracted_file(&path, suffix) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn try_refresh_tarball_siblings(extract_dir: &Path, target_exe: &Path) {
+    let Some(bin_dir) = target_exe.parent() else {
+        return;
+    };
+    if let Some(setup_ocr) = find_extracted_file(extract_dir, "/bin/gnome-scanner-setup-ocr") {
+        let dst_ocr = bin_dir.join("gnome-scanner-setup-ocr");
+        if dst_ocr.exists() {
+            let _ = atomic_replace_executable(&setup_ocr, &dst_ocr);
+        }
+    }
+    if let Some(prefix_dir) = bin_dir.parent() {
+        let dst_py = prefix_dir.join("share/gnome-scanner/python");
+        if dst_py.is_dir() && is_dir_writable(&dst_py) {
+            if let Some(src_py) = find_extracted_subdir(extract_dir, "share/gnome-scanner/python") {
+                let _ = copy_dir_recursive(&src_py, &dst_py);
+            }
+        }
+    }
+}
+
+fn find_extracted_subdir(root: &Path, suffix: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(s) = path.to_str() {
+                if s.ends_with(suffix) {
+                    return Some(path);
+                }
+            }
+            if let Some(found) = find_extracted_subdir(&path, suffix) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn preferred_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Downloads the recommended release asset, verifies SHA-256 (when listed in `SHA256SUMS.txt`),
+/// and either installs in-place (AppImage / standalone binary) or saves the installer package.
+pub fn download_and_apply_update(
+    check: &UpdateCheckResult,
+    mut on_progress: impl FnMut(&str),
+) -> Result<UpdateInstallOutcome> {
+    let asset = check.recommended_asset.as_ref().ok_or_else(|| {
+        ScannerError::UpdateFailed(format!(
+            "No compatible release asset found for {} ({}) in {}",
+            check.install_method.label(),
+            std::env::consts::ARCH,
+            check.latest.tag_name
+        ))
+    })?;
+
+    let work_dir = tempfile::tempdir()?;
+    let download_path = work_dir.path().join(&asset.name);
+
+    on_progress(&format!(
+        "Downloading {} ({})...",
+        asset.name, check.latest.tag_name
+    ));
+    http_download_file(&asset.browser_download_url, &download_path)?;
+
+    if let Some(sums_asset) = check
+        .latest
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+    {
+        on_progress("Verifying SHA-256 checksum...");
+        let sums_text = http_get_text(&sums_asset.browser_download_url, false)?;
+        let sums = parse_sha256_sums(&sums_text);
+        if let Some(expected_hex) = sums.get(&asset.name) {
+            verify_file_checksum(&download_path, expected_hex)?;
+        }
+    }
+
+    match check.install_method {
+        InstallMethod::AppImage => {
+            let appimage_path =
+                std::env::var_os("APPIMAGE")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        ScannerError::UpdateFailed(
+                            "APPIMAGE environment variable is not set.".to_string(),
+                        )
+                    })?;
+            on_progress(&format!(
+                "Updating AppImage at {}...",
+                appimage_path.display()
+            ));
+            atomic_replace_executable(&download_path, &appimage_path)?;
+            Ok(UpdateInstallOutcome {
+                version: check.latest.version.clone(),
+                installed_in_place: true,
+                target_path: appimage_path.clone(),
+                message: format!(
+                    "Updated AppImage to v{}. Restart to run the new version.",
+                    check.latest.version
+                ),
+                restart_executable: Some(appimage_path),
+            })
+        }
+        InstallMethod::StandaloneBinary => {
+            let target_exe = std::env::current_exe().map_err(|e| {
+                ScannerError::UpdateFailed(format!("Cannot locate current executable: {e}"))
+            })?;
+            on_progress(&format!("Updating binary at {}...", target_exe.display()));
+
+            if asset.name.to_ascii_lowercase().ends_with(".tar.gz") {
+                let extract_dir = work_dir.path().join("extracted");
+                fs::create_dir_all(&extract_dir)?;
+                let status = Command::new("tar")
+                    .arg("-xzf")
+                    .arg(&download_path)
+                    .arg("-C")
+                    .arg(&extract_dir)
+                    .status()?;
+                if !status.success() {
+                    return Err(ScannerError::UpdateFailed(format!(
+                        "Failed to extract {} (tar exited with {status})",
+                        asset.name
+                    )));
+                }
+                let new_bin =
+                    find_extracted_file(&extract_dir, "/bin/gnome-scanner").ok_or_else(|| {
+                        ScannerError::UpdateFailed(format!(
+                            "Archive {} did not contain bin/gnome-scanner",
+                            asset.name
+                        ))
+                    })?;
+                atomic_replace_executable(&new_bin, &target_exe)?;
+                try_refresh_tarball_siblings(&extract_dir, &target_exe);
+            } else {
+                atomic_replace_executable(&download_path, &target_exe)?;
+            }
+
+            Ok(UpdateInstallOutcome {
+                version: check.latest.version.clone(),
+                installed_in_place: true,
+                target_path: target_exe.clone(),
+                message: format!(
+                    "Updated gnome-scanner to v{}. Restart to run the new version.",
+                    check.latest.version
+                ),
+                restart_executable: Some(target_exe),
+            })
+        }
+        InstallMethod::DebianPackage | InstallMethod::RpmPackage | InstallMethod::Flatpak => {
+            let dest_dir = preferred_download_dir();
+            fs::create_dir_all(&dest_dir)?;
+            let dest_path = dest_dir.join(&asset.name);
+            on_progress(&format!("Saving package to {}...", dest_path.display()));
+            fs::copy(&download_path, &dest_path)?;
+
+            let install_hint = match check.install_method {
+                InstallMethod::DebianPackage => {
+                    format!("sudo apt install \"{}\"", dest_path.display())
+                }
+                InstallMethod::RpmPackage => {
+                    format!("sudo dnf install \"{}\"", dest_path.display())
+                }
+                InstallMethod::Flatpak => {
+                    format!("flatpak install --user \"{}\"", dest_path.display())
+                }
+                _ => dest_path.display().to_string(),
+            };
+
+            Ok(UpdateInstallOutcome {
+                version: check.latest.version.clone(),
+                installed_in_place: false,
+                target_path: dest_path.clone(),
+                message: format!(
+                    "Downloaded v{} to {}. Install with: {install_hint}",
+                    check.latest.version,
+                    dest_path.display()
+                ),
+                restart_executable: None,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_assets() -> Vec<ReleaseAsset> {
+        vec![
+            ReleaseAsset {
+                name: "gnome-scanner".into(),
+                browser_download_url: "https://example.com/gnome-scanner".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "gnome-scanner-0.0.4-linux-x86_64.tar.gz".into(),
+                browser_download_url: "https://example.com/tar.gz".into(),
+                size: 200,
+            },
+            ReleaseAsset {
+                name: "gnome-scanner_0.0.4_amd64.deb".into(),
+                browser_download_url: "https://example.com/deb".into(),
+                size: 300,
+            },
+            ReleaseAsset {
+                name: "gnome-scanner-0.0.4-1.fc41.x86_64.rpm".into(),
+                browser_download_url: "https://example.com/rpm".into(),
+                size: 400,
+            },
+            ReleaseAsset {
+                name: "gnome-scanner-0.0.4-x86_64.flatpak".into(),
+                browser_download_url: "https://example.com/flatpak".into(),
+                size: 500,
+            },
+            ReleaseAsset {
+                name: "GNOME_Scanner-0.0.4-x86_64.AppImage".into(),
+                browser_download_url: "https://example.com/appimage".into(),
+                size: 600,
+            },
+            ReleaseAsset {
+                name: "SHA256SUMS.txt".into(),
+                browser_download_url: "https://example.com/SHA256SUMS.txt".into(),
+                size: 700,
+            },
+        ]
+    }
+
+    #[test]
+    fn parses_and_compares_semver_tags() {
+        assert_eq!(
+            parse_version("v0.0.3").unwrap(),
+            semver::Version::new(0, 0, 3)
+        );
+        assert_eq!(
+            parse_version("V1.2.3").unwrap(),
+            semver::Version::new(1, 2, 3)
+        );
+        assert!(is_newer_version("0.0.3", "v0.0.4").unwrap());
+        assert!(!is_newer_version("0.0.3", "v0.0.3").unwrap());
+        assert!(!is_newer_version("0.1.0", "v0.0.9").unwrap());
+        assert!(parse_version("not-a-version").is_err());
+    }
+
+    #[test]
+    fn selects_matching_release_assets_for_install_methods() {
+        let assets = sample_assets();
+        assert_eq!(
+            select_release_asset(&assets, InstallMethod::AppImage, "x86_64")
+                .unwrap()
+                .name,
+            "GNOME_Scanner-0.0.4-x86_64.AppImage"
+        );
+        assert_eq!(
+            select_release_asset(&assets, InstallMethod::StandaloneBinary, "x86_64")
+                .unwrap()
+                .name,
+            "gnome-scanner-0.0.4-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            select_release_asset(&assets, InstallMethod::DebianPackage, "x86_64")
+                .unwrap()
+                .name,
+            "gnome-scanner_0.0.4_amd64.deb"
+        );
+        assert_eq!(
+            select_release_asset(&assets, InstallMethod::RpmPackage, "x86_64")
+                .unwrap()
+                .name,
+            "gnome-scanner-0.0.4-1.fc41.x86_64.rpm"
+        );
+        assert_eq!(
+            select_release_asset(&assets, InstallMethod::Flatpak, "x86_64")
+                .unwrap()
+                .name,
+            "gnome-scanner-0.0.4-x86_64.flatpak"
+        );
+    }
+
+    #[test]
+    fn parses_sha256_sums_and_verifies_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("gnome-scanner-0.0.4-linux-x86_64.tar.gz");
+        fs::write(&file_path, b"hello update payload").unwrap();
+
+        let digest = compute_file_sha256(&file_path).unwrap();
+        let sums_txt = format!(
+            "{digest}  dist/gnome-scanner-0.0.4-linux-x86_64.tar.gz\n\
+             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.deb\n"
+        );
+        let parsed = parse_sha256_sums(&sums_txt);
+        assert_eq!(
+            parsed
+                .get("gnome-scanner-0.0.4-linux-x86_64.tar.gz")
+                .map(String::as_str),
+            Some(digest.as_str())
+        );
+
+        verify_file_checksum(&file_path, &digest).unwrap();
+        let bad = "0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(verify_file_checksum(&file_path, bad).is_err());
+    }
+
+    #[test]
+    fn atomic_replace_executable_swaps_file_with_exec_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_exe = dir.path().join("gnome-scanner");
+        let new_exe = dir.path().join("staged_bin");
+        fs::write(&old_exe, b"old-binary").unwrap();
+        fs::write(&new_exe, b"new-binary-v0.0.4").unwrap();
+
+        atomic_replace_executable(&new_exe, &old_exe).unwrap();
+        assert_eq!(fs::read(&old_exe).unwrap(), b"new-binary-v0.0.4");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&old_exe).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+}

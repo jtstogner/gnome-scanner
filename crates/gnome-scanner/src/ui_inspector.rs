@@ -63,6 +63,7 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
             app.auto_crop_page(page_idx);
         }
         ui.toggle_value(&mut app.crop_mode, "Drag Crop");
+        ui.toggle_value(&mut app.dewarp_mode, "Dewarp");
     });
     ui.add_space(6.0);
 
@@ -132,6 +133,34 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
         }
         record_undo_on_release |= sharp_resp.drag_started();
 
+        if ui
+            .checkbox(
+                &mut page.transforms.despeckle,
+                "Despeckle (Remove Dust Specks)",
+            )
+            .changed()
+        {
+            discrete_changed = true;
+        }
+
+        let mut bleed_pct = page.transforms.bleed_through * 100.0;
+        let bleed_resp = ui
+            .add(
+                egui::Slider::new(&mut bleed_pct, 0.0..=100.0)
+                    .suffix("%")
+                    .text("Bleed-Through"),
+            )
+            .on_hover_text("Suppress faint text/shadows showing through double-sided paper");
+        if bleed_resp.changed() {
+            page.transforms.bleed_through = (bleed_pct / 100.0).clamp(0.0, 1.0);
+            if !bleed_resp.dragged() {
+                discrete_changed = true;
+            }
+        }
+        any_slider_dragging |= bleed_resp.dragged();
+        any_slider_stopped |= bleed_resp.drag_stopped();
+        record_undo_on_release |= bleed_resp.drag_started();
+
         ui.add_space(8.0);
         ui.heading("Color Mode");
         let mut mode_kind = match page.transforms.filter {
@@ -174,10 +203,10 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
         let mut top_pct = page.transforms.crop.top * 100.0;
         let mut bottom_pct = page.transforms.crop.bottom * 100.0;
 
-        let r_top = ui.add(egui::Slider::new(&mut top_pct, 0.0..=45.0).text("Top %"));
-        let r_bot = ui.add(egui::Slider::new(&mut bottom_pct, 0.0..=45.0).text("Bottom %"));
-        let r_left = ui.add(egui::Slider::new(&mut left_pct, 0.0..=45.0).text("Left %"));
-        let r_right = ui.add(egui::Slider::new(&mut right_pct, 0.0..=45.0).text("Right %"));
+        let r_top = ui.add(egui::Slider::new(&mut top_pct, 0.0..=90.0).text("Top %"));
+        let r_bot = ui.add(egui::Slider::new(&mut bottom_pct, 0.0..=90.0).text("Bottom %"));
+        let r_left = ui.add(egui::Slider::new(&mut left_pct, 0.0..=90.0).text("Left %"));
+        let r_right = ui.add(egui::Slider::new(&mut right_pct, 0.0..=90.0).text("Right %"));
 
         let crop_dragged =
             r_top.dragged() || r_bot.dragged() || r_left.dragged() || r_right.dragged();
@@ -206,6 +235,39 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
             || r_bot.drag_started()
             || r_left.drag_started()
             || r_right.drag_started();
+
+        ui.add_space(8.0);
+        if !page.transforms.perspective.is_identity()
+            && ui.small_button("Reset Dewarp Quad").clicked()
+        {
+            page.transforms.perspective = Default::default();
+            discrete_changed = true;
+        }
+
+        if !page.transforms.annotations.is_empty() {
+            ui.add_space(6.0);
+            ui.heading(format!(
+                "Annotations ({})",
+                page.transforms.annotations.len()
+            ));
+            let mut remove_ann: Option<usize> = None;
+            for (ai, ann) in page.transforms.annotations.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.small(format!("#{} {}", ai + 1, ann.kind.label()));
+                    if ui.small_button("×").clicked() {
+                        remove_ann = Some(ai);
+                    }
+                });
+            }
+            if let Some(ai) = remove_ann {
+                page.transforms.annotations.remove(ai);
+                discrete_changed = true;
+            }
+            if ui.small_button("Clear All Annotations").clicked() {
+                page.transforms.annotations.clear();
+                discrete_changed = true;
+            }
+        }
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -265,9 +327,47 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
     ui.horizontal(|ui| {
         ui.label("Title:");
         ui.add(egui::TextEdit::singleline(&mut app.pdf_title).desired_width(field_w));
-        if app.ocr_result.is_some() && ui.small_button("From OCR").clicked() {
+        if app.ocr_result.is_some()
+            && ui
+                .small_button("Smart Fill")
+                .on_hover_text("Infer title, date, and document tags from OCR text")
+                .clicked()
+        {
             app.suggest_title_from_ocr();
         }
+    });
+
+    ui.collapsing("Metadata & Password", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Author:");
+            ui.add(egui::TextEdit::singleline(&mut app.pdf_author).desired_width(field_w));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Subject:");
+            ui.add(egui::TextEdit::singleline(&mut app.pdf_subject).desired_width(field_w));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Keywords:");
+            ui.add(egui::TextEdit::singleline(&mut app.pdf_keywords).desired_width(field_w));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Open Password:");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.pdf_user_password)
+                    .password(true)
+                    .hint_text("Optional AES-256 open password")
+                    .desired_width(field_w),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Owner Password:");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.pdf_owner_password)
+                    .password(true)
+                    .hint_text("Optional permissions password")
+                    .desired_width(field_w),
+            );
+        });
     });
 
     egui::ComboBox::from_label("Page Size")
@@ -323,6 +423,132 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
             .clicked()
         {
             app.export_pdf_dialog(ctx, true);
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !app.session.is_empty() && !app.is_busy(),
+                egui::Button::new("Split Batch PDFs..."),
+            )
+            .on_hover_text("Split multi-page stack by blank separator sheets or every N pages")
+            .clicked()
+        {
+            app.show_batch_split_dialog = true;
+        }
+        if ui
+            .add_enabled(
+                !app.session.is_empty() && !app.is_busy(),
+                egui::Button::new("Print..."),
+            )
+            .on_hover_text("Print directly via CUPS")
+            .clicked()
+        {
+            app.open_print_dialog();
+        }
+        if ui
+            .add_enabled(
+                !app.session.is_empty() && !app.is_busy(),
+                egui::Button::new("Email PDF"),
+            )
+            .on_hover_text("Attach generated PDF to a new desktop email draft")
+            .clicked()
+        {
+            app.start_email_pdf(ctx);
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !app.session.is_empty() && !app.is_busy() && app.watch_folder.is_some(),
+                egui::Button::new("Send to Watch Folder"),
+            )
+            .clicked()
+        {
+            app.start_send_to_watch_folder(ctx);
+        }
+        if ui
+            .add_enabled(
+                !app.session.is_empty()
+                    && !app.is_busy()
+                    && !app.paperless_url.trim().is_empty()
+                    && !app.paperless_token.trim().is_empty(),
+                egui::Button::new("Upload Paperless-ngx"),
+            )
+            .clicked()
+        {
+            app.start_upload_paperless(ctx);
+        }
+    });
+
+    ui.collapsing("Watch Folder & Paperless-ngx", |ui| {
+        let mut settings_dirty = false;
+        let cur_wf = app
+            .watch_folder
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(Not set)".to_string());
+        ui.horizontal_wrapped(|ui| {
+            ui.small(format!("Watch dir: {cur_wf}"));
+            if ui.small_button("Browse...").clicked() {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Select Watch Folder")
+                    .pick_folder()
+                {
+                    app.watch_folder = Some(dir);
+                    settings_dirty = true;
+                }
+            }
+            if app.watch_folder.is_some() && ui.small_button("Clear").clicked() {
+                app.watch_folder = None;
+                settings_dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Paperless URL:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.paperless_url)
+                        .hint_text("https://paperless.example.com")
+                        .desired_width(field_w),
+                )
+                .changed()
+            {
+                settings_dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("API Token:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.paperless_token)
+                        .password(true)
+                        .desired_width(field_w),
+                )
+                .changed()
+            {
+                settings_dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Tags:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.paperless_tags)
+                        .hint_text("comma-separated tag IDs")
+                        .desired_width(field_w),
+                )
+                .changed()
+            {
+                settings_dirty = true;
+            }
+        });
+        if settings_dirty {
+            app.save_current_settings();
         }
     });
 
@@ -639,6 +865,12 @@ fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) 
             if ui.small_button("Save .json").clicked() {
                 export_kind = Some("json");
             }
+            if ui.small_button("Tables .csv").clicked() {
+                export_kind = Some("csv");
+            }
+            if ui.small_button("Tables .xlsx").clicked() {
+                export_kind = Some("xlsx");
+            }
         });
         if let Some(kind) = export_kind {
             app.export_ocr_dialog(kind);
@@ -652,6 +884,10 @@ fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) 
                 app.export_pdf_dialog(ctx, true);
             }
             ui.checkbox(&mut app.show_ocr_overlay, "Show OCR Boxes");
+            if ui.small_button("Find (Ctrl+F)").clicked() {
+                app.show_search_bar = true;
+                app.show_ocr_overlay = true;
+            }
         });
 
         ui.add_space(4.0);

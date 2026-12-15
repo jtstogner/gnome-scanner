@@ -4,10 +4,13 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use lopdf::content::{Content, Operation};
+use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+use lopdf::encryption::{EncryptionState, EncryptionVersion, Permissions};
 use lopdf::{dictionary, Document, Object, Stream};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Input page image paired with its physical DPI for PDF page sizing.
 #[derive(Debug, Clone)]
@@ -48,9 +51,14 @@ impl PdfPageSize {
 pub struct PdfExportOptions {
     pub jpeg_quality: u8,
     pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: String,
     pub creator: String,
     pub page_size: PdfPageSize,
     pub max_dpi: Option<u32>,
+    pub user_password: Option<String>,
+    pub owner_password: Option<String>,
 }
 
 impl Default for PdfExportOptions {
@@ -58,9 +66,14 @@ impl Default for PdfExportOptions {
         Self {
             jpeg_quality: 85,
             title: "Scanned Document".to_string(),
+            author: String::new(),
+            subject: String::new(),
+            keywords: String::new(),
             creator: "GNOME Scanner".to_string(),
             page_size: PdfPageSize::Original,
             max_dpi: None,
+            user_password: None,
+            owner_password: None,
         }
     }
 }
@@ -283,11 +296,21 @@ fn build_pdf(
         }),
     );
 
-    let info_id = doc.add_object(dictionary! {
+    let mut info_dict = dictionary! {
         "Title" => Object::string_literal(opts.title.as_bytes()),
         "Creator" => Object::string_literal(opts.creator.as_bytes()),
         "Producer" => Object::string_literal("gnome-scanner (lopdf)"),
-    });
+    };
+    if !opts.author.trim().is_empty() {
+        info_dict.set("Author", Object::string_literal(opts.author.as_bytes()));
+    }
+    if !opts.subject.trim().is_empty() {
+        info_dict.set("Subject", Object::string_literal(opts.subject.as_bytes()));
+    }
+    if !opts.keywords.trim().is_empty() {
+        info_dict.set("Keywords", Object::string_literal(opts.keywords.as_bytes()));
+    }
+    let info_id = doc.add_object(info_dict);
 
     let catalog_id = doc.add_object(dictionary! {
         "Type" => "Catalog",
@@ -297,6 +320,41 @@ fn build_pdf(
     doc.trailer.set("Root", catalog_id);
     doc.trailer.set("Info", info_id);
     doc.compress();
+
+    let user_pw = opts.user_password.as_deref().unwrap_or("").trim();
+    let owner_pw = opts.owner_password.as_deref().unwrap_or("").trim();
+    if !user_pw.is_empty() || !owner_pw.is_empty() {
+        let effective_owner = if owner_pw.is_empty() {
+            user_pw
+        } else {
+            owner_pw
+        };
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+
+        let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+        let permissions = Permissions::PRINTABLE
+            | Permissions::COPYABLE
+            | Permissions::COPYABLE_FOR_ACCESSIBILITY
+            | Permissions::PRINTABLE_IN_HIGH_QUALITY;
+
+        doc.version = "2.0".to_string();
+        let state = EncryptionState::try_from(EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+            file_encryption_key: &key,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: effective_owner,
+            user_password: user_pw,
+            permissions,
+        })
+        .map_err(|e| ScannerError::Pdf(format!("Failed to initialize PDF encryption: {e}")))?;
+        doc.encrypt(&state)
+            .map_err(|e| ScannerError::Pdf(format!("Failed to encrypt PDF: {e}")))?;
+    }
+
     doc.save(output_path)
         .map_err(|e| ScannerError::Pdf(format!("Failed to save PDF: {e}")))?;
 
@@ -465,5 +523,35 @@ mod tests {
             text.contains("Total Due: $125.00"),
             "Expected page 2 OCR text in extracted PDF text, got: {text}"
         );
+    }
+
+    #[test]
+    fn exports_password_protected_pdf_with_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("protected.pdf");
+        let pages = vec![RenderedPage {
+            image: DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                200,
+                200,
+                Rgba([255, 255, 255, 255]),
+            )),
+            dpi: 150,
+        }];
+        let opts = PdfExportOptions {
+            title: "Confidential Brief".to_string(),
+            author: "Jane Doe".to_string(),
+            subject: "Q4 Review".to_string(),
+            keywords: "confidential, review".to_string(),
+            user_password: Some("open-secret".to_string()),
+            owner_password: Some("owner-secret".to_string()),
+            ..Default::default()
+        };
+        export_pdf(&pages, &pdf_path, &opts).unwrap();
+
+        let mut loaded = Document::load(&pdf_path).unwrap();
+        assert!(loaded.is_encrypted());
+        assert!(loaded.decrypt("wrong-password").is_err());
+        loaded.decrypt("open-secret").unwrap();
+        assert_eq!(loaded.get_pages().len(), 1);
     }
 }

@@ -80,8 +80,12 @@ pub fn default_scan_presets() -> Vec<ScanPreset> {
     ]
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 /// Persisted user preferences and last-used scanner state.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub last_device: Option<ScannerDevice>,
@@ -96,6 +100,38 @@ pub struct AppSettings {
     pub ocr_confidence: Option<f32>,
     pub ocr_det_box_thresh: Option<f32>,
     pub ocr_scale: Option<f32>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    pub skipped_update_version: Option<String>,
+    pub watch_folder: Option<PathBuf>,
+    pub paperless_url: Option<String>,
+    pub paperless_token: Option<String>,
+    pub paperless_tags: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            last_device: None,
+            last_capabilities: None,
+            last_source: None,
+            last_mode: None,
+            last_dpi: None,
+            include_video_devices: false,
+            last_export_dir: None,
+            dark_mode: None,
+            presets: Vec::new(),
+            ocr_confidence: None,
+            ocr_det_box_thresh: None,
+            ocr_scale: None,
+            auto_check_updates: default_auto_check_updates(),
+            skipped_update_version: None,
+            watch_folder: None,
+            paperless_url: None,
+            paperless_token: None,
+            paperless_tags: String::new(),
+        }
+    }
 }
 
 /// Returns the XDG config file path (`~/.config/gnome-scanner/settings.json`).
@@ -211,6 +247,7 @@ mod tests {
                 has_adf: true,
                 adf_source_name: Some("ADF".into()),
                 flatbed_source_name: Some("Flatbed".into()),
+                ..Default::default()
             }),
             last_source: Some("ADF".into()),
             last_mode: Some("Gray".into()),
@@ -222,11 +259,28 @@ mod tests {
             ocr_confidence: Some(0.35),
             ocr_det_box_thresh: Some(0.4),
             ocr_scale: Some(3.5),
+            auto_check_updates: false,
+            skipped_update_version: Some("0.0.4".to_string()),
+            watch_folder: Some(PathBuf::from("/tmp/consume")),
+            paperless_url: Some("https://paperless.local".to_string()),
+            paperless_token: Some("tok-123".to_string()),
+            paperless_tags: "scanned, inbox".to_string(),
         };
 
         save_settings_to(&path, &settings).unwrap();
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn legacy_settings_default_auto_check_updates_to_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.json");
+        std::fs::write(&path, r#"{"include_video_devices": true}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert!(loaded.include_video_devices);
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
     }
 
     #[test]

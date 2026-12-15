@@ -1,16 +1,20 @@
 mod app;
 mod theme;
 mod ui_canvas;
+mod ui_dialogs;
 mod ui_inspector;
 mod ui_sidebar;
 
 use app::ScannerApp;
 use clap::{Parser, Subcommand, ValueEnum};
 use scanner_core::{
-    check_worker, export_docx_from_markdown, export_html, export_json, export_markdown, export_pdf,
-    export_plain_text, export_searchable_pdf, list_devices, run_ocr, scan_adf_batch, scan_single,
-    OcrEngine, OcrRequestOptions, PdfExportOptions, PdfPageSize, RenderedPage, ScanJobConfig,
+    check_for_updates, check_worker, download_and_apply_update, export_docx_from_markdown,
+    export_html, export_json, export_markdown, export_pdf, export_plain_text,
+    export_searchable_pdf, export_tables_csv, export_tables_xlsx, infer_smart_metadata_from_ocr,
+    list_devices, run_ocr, scan_adf_batch, scan_single, OcrEngine, OcrRequestOptions,
+    PdfExportOptions, PdfPageSize, RenderedPage, ScanJobConfig,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -117,6 +121,12 @@ enum Commands {
         /// Write structured Docling JSON output to file
         #[arg(long)]
         json: Option<PathBuf>,
+        /// Export detected Markdown tables to CSV
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// Export detected Markdown tables to Excel (.xlsx)
+        #[arg(long)]
+        xlsx: Option<PathBuf>,
         /// Write a searchable PDF combining images and Docling OCR text
         #[arg(long)]
         searchable_pdf: Option<PathBuf>,
@@ -129,6 +139,18 @@ enum Commands {
         /// Assumed DPI for searchable PDF sizing
         #[arg(long, default_value_t = 300)]
         dpi: u32,
+        /// Optional PDF Author metadata
+        #[arg(long, default_value = "")]
+        author: String,
+        /// Optional PDF Subject metadata
+        #[arg(long, default_value = "")]
+        subject: String,
+        /// Optional PDF Keywords metadata
+        #[arg(long, default_value = "")]
+        keywords: String,
+        /// Optional open password for AES-256 PDF encryption
+        #[arg(long)]
+        password: Option<String>,
     },
     /// Assemble images into a multi-page PDF
     ExportPdf {
@@ -153,9 +175,51 @@ enum Commands {
         /// PDF document title
         #[arg(long, default_value = "Scanned Document")]
         title: String,
+        /// Optional PDF Author metadata
+        #[arg(long, default_value = "")]
+        author: String,
+        /// Optional PDF Subject metadata
+        #[arg(long, default_value = "")]
+        subject: String,
+        /// Optional PDF Keywords metadata
+        #[arg(long, default_value = "")]
+        keywords: String,
+        /// Optional open password for AES-256 PDF encryption
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Watch an input folder for new scans/images and convert them to PDFs (optionally searchable)
+    Watch {
+        /// Folder to monitor for incoming PNG/JPEG/TIFF/WebP/PDF files
+        #[arg(short, long)]
+        input_dir: PathBuf,
+        /// Output folder for generated PDFs
+        #[arg(short, long)]
+        output_dir: PathBuf,
+        /// Run Docling OCR and embed a searchable text layer
+        #[arg(long)]
+        ocr: bool,
+        /// Assumed DPI for raster images
+        #[arg(long, default_value_t = 300)]
+        dpi: u32,
+        /// Poll interval in seconds
+        #[arg(long, default_value_t = 3)]
+        interval_secs: u64,
+        /// Process existing files once and exit
+        #[arg(long)]
+        once: bool,
     },
     /// Check Python Docling OCR worker availability
     CheckOcr,
+    /// Check GitHub Releases for updates or install the latest release
+    Update {
+        /// Only check if a newer release is available without downloading
+        #[arg(long)]
+        check: bool,
+        /// Download/install even when already on the latest version
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -254,6 +318,7 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                 dpi,
                 batch_adf: adf,
                 max_pages,
+                region: None,
             };
             if adf {
                 let pages = scan_adf_batch(&cfg, &output, Duration::from_secs(180), |p| {
@@ -279,10 +344,16 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
             html,
             docx,
             json,
+            csv,
+            xlsx,
             searchable_pdf,
             page_size,
             max_dpi,
             dpi,
+            author,
+            subject,
+            keywords,
+            password,
         } => {
             let languages = lang
                 .split(',')
@@ -321,6 +392,14 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                 export_json(&result, json_path)?;
                 eprintln!("Wrote JSON to {}", json_path.display());
             }
+            if let Some(ref csv_path) = csv {
+                let n = export_tables_csv(&result, csv_path)?;
+                eprintln!("Wrote {n} table(s) to {}", csv_path.display());
+            }
+            if let Some(ref xlsx_path) = xlsx {
+                let n = export_tables_xlsx(&result, xlsx_path)?;
+                eprintln!("Wrote {n} table(s) to {}", xlsx_path.display());
+            }
             if let Some(ref pdf_path) = searchable_pdf {
                 let mut rendered = Vec::with_capacity(images.len());
                 for path in &images {
@@ -330,6 +409,10 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }
                 let pdf_opts = PdfExportOptions {
+                    author,
+                    subject,
+                    keywords,
+                    user_password: password,
                     page_size: page_size.into(),
                     max_dpi,
                     ..Default::default()
@@ -342,6 +425,8 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                 && html.is_none()
                 && docx.is_none()
                 && json.is_none()
+                && csv.is_none()
+                && xlsx.is_none()
                 && searchable_pdf.is_none()
             {
                 println!("{}", result.markdown);
@@ -355,6 +440,10 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
             page_size,
             max_dpi,
             title,
+            author,
+            subject,
+            keywords,
+            password,
         } => {
             let mut rendered = Vec::with_capacity(images.len());
             for path in &images {
@@ -366,12 +455,109 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
             let opts = PdfExportOptions {
                 jpeg_quality: quality,
                 title,
+                author,
+                subject,
+                keywords,
                 creator: "GNOME Scanner".to_string(),
                 page_size: page_size.into(),
                 max_dpi,
+                user_password: password,
+                owner_password: None,
             };
             export_pdf(&rendered, &output, &opts)?;
             println!("Saved PDF to {}", output.display());
+        }
+        Commands::Watch {
+            input_dir,
+            output_dir,
+            ocr,
+            dpi,
+            interval_secs,
+            once,
+        } => {
+            std::fs::create_dir_all(&input_dir)?;
+            std::fs::create_dir_all(&output_dir)?;
+            let mut processed: HashSet<PathBuf> = HashSet::new();
+            loop {
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(&input_dir)?
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && !p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|s| s.starts_with('.'))
+                    })
+                    .collect();
+                entries.sort();
+
+                for path in entries {
+                    if !processed.insert(path.clone()) {
+                        continue;
+                    }
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !matches!(
+                        ext.as_str(),
+                        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "webp" | "bmp" | "pnm"
+                    ) {
+                        continue;
+                    }
+                    let img = match image::open(&path) {
+                        Ok(i) => i,
+                        Err(e) => {
+                            eprintln!("Skipping '{}': {e}", path.display());
+                            continue;
+                        }
+                    };
+                    let pages = vec![RenderedPage { image: img, dpi }];
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("scan")
+                        .to_string();
+                    if ocr {
+                        match run_ocr(
+                            std::slice::from_ref(&path),
+                            &OcrRequestOptions::default(),
+                            |_| {},
+                        ) {
+                            Ok(ocr_res) => {
+                                let meta = infer_smart_metadata_from_ocr(&ocr_res);
+                                let out_pdf = output_dir.join(&meta.suggested_filename);
+                                let opts = PdfExportOptions {
+                                    title: meta.suggested_title,
+                                    keywords: meta.tags.join(", "),
+                                    ..Default::default()
+                                };
+                                export_searchable_pdf(&pages, &ocr_res, &out_pdf, &opts)?;
+                                println!(
+                                    "Processed (OCR): {} -> {}",
+                                    path.display(),
+                                    out_pdf.display()
+                                );
+                            }
+                            Err(e) => eprintln!("OCR failed for '{}': {e}", path.display()),
+                        }
+                    } else {
+                        let out_pdf = output_dir.join(format!("{stem}.pdf"));
+                        let opts = PdfExportOptions {
+                            title: stem,
+                            ..Default::default()
+                        };
+                        export_pdf(&pages, &out_pdf, &opts)?;
+                        println!("Processed: {} -> {}", path.display(), out_pdf.display());
+                    }
+                }
+
+                if once {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(interval_secs.max(1)));
+            }
         }
         Commands::CheckOcr => {
             let status = check_worker()?;
@@ -379,6 +565,30 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
             if !status.available {
                 std::process::exit(1);
             }
+        }
+        Commands::Update { check, force } => {
+            let result = check_for_updates(env!("CARGO_PKG_VERSION"))?;
+            println!("Current version : v{}", result.current_version);
+            println!("Latest release  : v{}", result.latest.version);
+            println!("Install mode    : {}", result.install_method.label());
+            println!("Release URL     : {}", result.latest.html_url);
+            if let Some(ref asset) = result.recommended_asset {
+                println!("Matched asset   : {}", asset.name);
+            }
+            if check {
+                if result.update_available {
+                    println!("Update available: v{}", result.latest.version);
+                } else {
+                    println!("Already up to date (v{})", result.current_version);
+                }
+                return Ok(());
+            }
+            if !result.update_available && !force {
+                println!("Already up to date (v{})", result.current_version);
+                return Ok(());
+            }
+            let outcome = download_and_apply_update(&result, |msg| eprintln!("{msg}"))?;
+            println!("{}", outcome.message);
         }
     }
     Ok(())

@@ -36,7 +36,9 @@ A Linux desktop document scanning application built with **Rust** (`eframe`/`egu
   - Powered by [Docling](https://github.com/DS4SD/docling) (`auto`, `rapidocr`, `easyocr`, or `tesseract` backends)
   - Exports structured **Markdown** (`.md`), **Plain Text** (`.txt`), **Docling JSON** (`.json`), and **Searchable PDF** (`.pdf` with an invisible positioned text layer)
 - **Headless CLI**
-  - `gnome-scanner devices`, `scan`, `ocr`, `export-pdf`, and `check-ocr`
+  - `gnome-scanner devices`, `scan`, `ocr`, `export-pdf`, `check-ocr`, and `update`
+- **GitHub Releases Auto-Update**
+  - Checks GitHub Releases for newer versions, verifies `SHA256SUMS.txt` checksums, and updates AppImage/standalone binaries in place (or downloads `.deb`/`.rpm`/`.flatpak` installers)
 
 ## Architecture
 
@@ -103,6 +105,10 @@ gnome-scanner ocr page1.png page2.png --engine rapidocr --markdown out.md --sear
 
 # Assemble images into a standard multi-page PDF
 gnome-scanner export-pdf page1.png page2.png -o document.pdf
+
+# Check for updates or install the latest GitHub Release
+gnome-scanner update --check
+gnome-scanner update
 ```
 
 ## Linux Packaging & GitHub Actions

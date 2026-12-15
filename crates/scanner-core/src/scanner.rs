@@ -45,8 +45,18 @@ impl ScannerDevice {
     }
 }
 
+/// Physical scan region on a flatbed platen in millimeters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScanRegionMm {
+    pub left_mm: f32,
+    pub top_mm: f32,
+    pub width_mm: f32,
+    pub height_mm: f32,
+}
+
 /// Probed options for a specific SANE scanner device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScannerCapabilities {
     pub sources: Vec<String>,
     pub modes: Vec<String>,
@@ -54,6 +64,8 @@ pub struct ScannerCapabilities {
     pub has_adf: bool,
     pub adf_source_name: Option<String>,
     pub flatbed_source_name: Option<String>,
+    pub max_width_mm: Option<f32>,
+    pub max_height_mm: Option<f32>,
 }
 
 impl Default for ScannerCapabilities {
@@ -69,12 +81,24 @@ impl Default for ScannerCapabilities {
             has_adf: false,
             adf_source_name: None,
             flatbed_source_name: Some("Flatbed".to_string()),
+            max_width_mm: None,
+            max_height_mm: None,
         }
     }
 }
 
+impl ScannerCapabilities {
+    /// Returns the flatbed width and height in millimeters, falling back to A4/Letter max (`215.9 x 297.0 mm`).
+    pub fn bed_size_mm(&self) -> (f32, f32) {
+        (
+            self.max_width_mm.unwrap_or(215.9).max(50.0),
+            self.max_height_mm.unwrap_or(297.0).max(50.0),
+        )
+    }
+}
+
 /// Configuration for a single-page or ADF batch scan job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanJobConfig {
     pub device: String,
     pub source: Option<String>,
@@ -82,6 +106,8 @@ pub struct ScanJobConfig {
     pub dpi: u32,
     pub batch_adf: bool,
     pub max_pages: Option<u32>,
+    #[serde(default)]
+    pub region: Option<ScanRegionMm>,
 }
 
 /// Target destination for `build_scan_args`.
@@ -270,14 +296,44 @@ fn is_flatbed_name(name: &str) -> bool {
     lower.contains("flatbed") || lower.contains("platen")
 }
 
-/// Parses `--source`, `--mode`, and `--resolution` from `scanimage --help` output.
+fn parse_mm_upper_bound(rest: &str) -> Option<f32> {
+    let opts = strip_default_bracket(rest);
+    let cleaned = opts.split_whitespace().next().unwrap_or("");
+    let range_str = cleaned.trim_end_matches("mm");
+    let (_, upper) = range_str.split_once("..")?;
+    let val = upper.trim().trim_end_matches("mm").parse::<f32>().ok()?;
+    if val.is_finite() && val >= 20.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Parses `--source`, `--mode`, `--resolution`, `-x`, and `-y` from `scanimage --help` output.
 pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
     let mut sources: Vec<String> = Vec::new();
     let mut modes: Vec<String> = Vec::new();
     let mut resolutions: Vec<u32> = Vec::new();
+    let mut max_width_mm: Option<f32> = None;
+    let mut max_height_mm: Option<f32> = None;
 
     for line in help_output.lines() {
         let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("-x ") {
+            if !rest.contains("[inactive]") {
+                if let Some(v) = parse_mm_upper_bound(rest) {
+                    max_width_mm = Some(v);
+                }
+            }
+            continue;
+        } else if let Some(rest) = trimmed.strip_prefix("-y ") {
+            if !rest.contains("[inactive]") {
+                if let Some(v) = parse_mm_upper_bound(rest) {
+                    max_height_mm = Some(v);
+                }
+            }
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("--source ") {
             if rest.contains("[inactive]") {
                 continue;
@@ -362,6 +418,8 @@ pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
         has_adf,
         adf_source_name,
         flatbed_source_name,
+        max_width_mm,
+        max_height_mm,
     }
 }
 
@@ -460,6 +518,21 @@ pub fn build_scan_args(config: &ScanJobConfig, target: ScanOutputTarget<'_>) -> 
     if config.dpi > 0 {
         args.push("--resolution".to_string());
         args.push(config.dpi.to_string());
+    }
+
+    if !config.batch_adf {
+        if let Some(region) = config.region {
+            if region.width_mm >= 1.0 && region.height_mm >= 1.0 {
+                args.push("-l".to_string());
+                args.push(format!("{:.1}", region.left_mm.max(0.0)));
+                args.push("-t".to_string());
+                args.push(format!("{:.1}", region.top_mm.max(0.0)));
+                args.push("-x".to_string());
+                args.push(format!("{:.1}", region.width_mm));
+                args.push("-y".to_string());
+                args.push(format!("{:.1}", region.height_mm));
+            }
+        }
     }
 
     match target {
@@ -826,6 +899,7 @@ Options specific to device `test':
             dpi: 300,
             batch_adf: false,
             max_pages: None,
+            region: None,
         };
         let args = build_scan_args(&cfg, ScanOutputTarget::SingleFile(Path::new("/tmp/p1.png")));
         assert_eq!(
@@ -845,6 +919,24 @@ Options specific to device `test':
             ]
         );
 
+        let region_cfg = ScanJobConfig {
+            region: Some(ScanRegionMm {
+                left_mm: 10.0,
+                top_mm: 20.5,
+                width_mm: 150.0,
+                height_mm: 200.0,
+            }),
+            ..cfg
+        };
+        let region_args = build_scan_args(
+            &region_cfg,
+            ScanOutputTarget::SingleFile(Path::new("/tmp/reg.png")),
+        );
+        assert!(region_args.windows(2).any(|w| w == ["-l", "10.0"]));
+        assert!(region_args.windows(2).any(|w| w == ["-t", "20.5"]));
+        assert!(region_args.windows(2).any(|w| w == ["-x", "150.0"]));
+        assert!(region_args.windows(2).any(|w| w == ["-y", "200.0"]));
+
         let adf_cfg = ScanJobConfig {
             device: "airscan:e0:HP".to_string(),
             source: Some("ADF".to_string()),
@@ -852,6 +944,7 @@ Options specific to device `test':
             dpi: 200,
             batch_adf: true,
             max_pages: Some(5),
+            region: None,
         };
         let adf_args = build_scan_args(
             &adf_cfg,

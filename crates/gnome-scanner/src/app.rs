@@ -1,17 +1,20 @@
 use crate::theme::{accent_color, apply_adwaita_theme};
-use crate::{ui_canvas, ui_inspector, ui_sidebar};
+use crate::{ui_canvas, ui_dialogs, ui_inspector, ui_sidebar};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use scanner_core::{
-    apply_rotation_and_deskew, check_worker, default_scan_presets, detect_auto_crop,
+    apply_rotation_and_deskew, check_for_updates, check_worker, compose_email_with_attachment,
+    default_scan_presets, detect_auto_crop, detect_install_method, download_and_apply_update,
     estimate_skew_angle, export_docx_from_markdown, export_html, export_image, export_json,
-    export_markdown, export_pdf, export_plain_text, export_searchable_pdf, generate_thumbnail,
-    list_devices, load_settings, probe_capabilities, run_ocr_cancellable, run_setup_ocr_script,
-    save_settings, scan_adf_batch_cancellable, scan_single_cancellable, suggest_export_filename,
-    AppSettings, ColorFilter, ContentPatch, DocumentSession, ImageExportFormat, OcrEngine,
-    OcrRequestOptions, OcrResult, PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage,
-    Rotation, ScanJobConfig, ScanPreset, ScannerCapabilities, ScannerDevice, ScannerError,
-    WorkerStatus,
+    export_markdown, export_pdf, export_plain_text, export_searchable_pdf, export_tables_csv,
+    export_tables_xlsx, export_to_watch_folder, generate_thumbnail, infer_smart_metadata_from_ocr,
+    list_devices, list_printers, load_settings, print_pdf, probe_capabilities, run_ocr_cancellable,
+    run_setup_ocr_script, save_settings, scan_adf_batch_cancellable, scan_single_cancellable,
+    suggest_export_filename, upload_to_paperless_ngx, AnnotationKind, AppSettings, ColorFilter,
+    ContentPatch, DocumentSession, ImageExportFormat, OcrEngine, OcrRequestOptions, OcrResult,
+    PageAnnotation, PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage, Rotation,
+    ScanJobConfig, ScanPreset, ScanRegionMm, ScannerCapabilities, ScannerDevice, ScannerError,
+    UpdateCheckResult, UpdateInstallOutcome, WorkerStatus, CURRENT_VERSION,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +49,25 @@ pub(crate) enum ImageExportScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnnotationTool {
+    None,
+    Redact,
+    Erase,
+    Highlight,
+}
+
+impl AnnotationTool {
+    pub(crate) fn kind(self) -> Option<AnnotationKind> {
+        match self {
+            Self::None => None,
+            Self::Redact => Some(AnnotationKind::RedactBlack),
+            Self::Erase => Some(AnnotationKind::ErasePaper),
+            Self::Highlight => Some(AnnotationKind::HighlightYellow),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CropHandle {
     TopLeft,
     TopRight,
@@ -77,6 +99,7 @@ pub(crate) enum WorkerEvent {
         auto_deskew: bool,
         auto_crop: bool,
         filter: Option<ColorFilter>,
+        enter_crop_mode: bool,
     },
     ScanFinished(Result<usize, String>),
     OcrStatusChecked(Result<WorkerStatus, String>),
@@ -89,6 +112,12 @@ pub(crate) enum WorkerEvent {
     OcrInstallLog(String),
     OcrInstallFinished(Result<(), String>),
     ExportFinished(Result<String, String>),
+    UpdateCheckFinished {
+        silent: bool,
+        result: Result<UpdateCheckResult, String>,
+    },
+    UpdateProgress(String),
+    UpdateInstallFinished(Result<UpdateInstallOutcome, String>),
 }
 
 pub(crate) enum ContentUndoEntry {
@@ -118,10 +147,19 @@ pub struct ScannerApp {
     // Interactive canvas tools
     pub(crate) crop_mode: bool,
     pub(crate) active_crop_handle: Option<CropHandle>,
+    pub(crate) dewarp_mode: bool,
+    pub(crate) active_dewarp_corner: Option<usize>,
+    pub(crate) annotation_tool: AnnotationTool,
+    pub(crate) drawing_annotation: Option<([f32; 2], [f32; 2])>,
+    pub(crate) annotation_counter: u64,
     pub(crate) is_dragging_slider: bool,
     pub(crate) show_ocr_overlay: bool,
     pub(crate) selected_ocr_block: Option<usize>,
     pub(crate) dragging_ocr_block: Option<(usize, egui::Vec2)>,
+    pub(crate) show_search_bar: bool,
+    pub(crate) search_query: String,
+    pub(crate) search_matches: Vec<(usize, usize)>,
+    pub(crate) search_match_idx: usize,
     pub(crate) content_undo_stack: Vec<ContentUndoEntry>,
     pub(crate) content_redo_stack: Vec<ContentUndoEntry>,
 
@@ -150,6 +188,11 @@ pub struct ScannerApp {
 
     // Export state
     pub(crate) pdf_title: String,
+    pub(crate) pdf_author: String,
+    pub(crate) pdf_subject: String,
+    pub(crate) pdf_keywords: String,
+    pub(crate) pdf_user_password: String,
+    pub(crate) pdf_owner_password: String,
     pub(crate) pdf_quality: u8,
     pub(crate) pdf_page_size: PdfPageSize,
     pub(crate) pdf_max_dpi: Option<u32>,
@@ -157,6 +200,22 @@ pub struct ScannerApp {
     pub(crate) image_quality: u8,
     pub(crate) image_scope: ImageExportScope,
     pub(crate) last_export_dir: Option<PathBuf>,
+
+    // Workflow dialogs & external integrations
+    pub(crate) show_presets_dialog: bool,
+    pub(crate) editing_preset_idx: Option<usize>,
+    pub(crate) show_print_dialog: bool,
+    pub(crate) available_printers: Vec<String>,
+    pub(crate) selected_printer: Option<String>,
+    pub(crate) print_copies: u32,
+    pub(crate) show_batch_split_dialog: bool,
+    pub(crate) split_by_blanks: bool,
+    pub(crate) split_every_n: usize,
+    pub(crate) split_searchable: bool,
+    pub(crate) watch_folder: Option<PathBuf>,
+    pub(crate) paperless_url: String,
+    pub(crate) paperless_token: String,
+    pub(crate) paperless_tags: String,
 
     // Docling OCR state
     pub(crate) worker_status: Option<WorkerStatus>,
@@ -185,6 +244,16 @@ pub struct ScannerApp {
     pub(crate) progress_fraction: Option<f32>,
     pub(crate) error_banner: Option<String>,
 
+    // GitHub Releases self-update state
+    pub(crate) auto_check_updates: bool,
+    pub(crate) skipped_update_version: Option<String>,
+    pub(crate) is_checking_updates: bool,
+    pub(crate) is_updating: bool,
+    pub(crate) update_check: Option<UpdateCheckResult>,
+    pub(crate) update_outcome: Option<UpdateInstallOutcome>,
+    pub(crate) update_banner_dismissed: bool,
+    pub(crate) show_update_dialog: bool,
+
     // Texture & decoded proxy cache
     pub(crate) app_icon_tex: Option<TextureHandle>,
     preview_source_cache: Option<(String, DynamicImage, DynamicImage)>,
@@ -202,14 +271,11 @@ impl ScannerApp {
         apply_adwaita_theme(&cc.egui_ctx, dark_mode);
 
         let (tx, rx) = mpsc::channel();
-        let session = dirs::data_local_dir()
-            .map(|d| d.join("gnome-scanner/session"))
-            .and_then(|dir| DocumentSession::open_or_create_persistent(dir).ok())
-            .unwrap_or_else(|| {
-                DocumentSession::new().expect("Failed to create temp document session")
-            });
-
-        let selected_page = if session.is_empty() { None } else { Some(0) };
+        if let Some(legacy_dir) = dirs::data_local_dir().map(|d| d.join("gnome-scanner/session")) {
+            let _ = std::fs::remove_dir_all(&legacy_dir);
+        }
+        let session = DocumentSession::new().expect("Failed to create temp document session");
+        let selected_page = None;
 
         let (devices, selected_device_idx, preferred_device_name, caps, startup_status, has_saved) =
             if let Some(saved_dev) = settings.last_device.clone() {
@@ -284,10 +350,19 @@ impl ScannerApp {
             zoom: 1.0,
             crop_mode: false,
             active_crop_handle: None,
+            dewarp_mode: false,
+            active_dewarp_corner: None,
+            annotation_tool: AnnotationTool::None,
+            drawing_annotation: None,
+            annotation_counter: 0,
             is_dragging_slider: false,
             show_ocr_overlay: false,
             selected_ocr_block: None,
             dragging_ocr_block: None,
+            show_search_bar: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_match_idx: 0,
             content_undo_stack: Vec::new(),
             content_redo_stack: Vec::new(),
             devices,
@@ -308,6 +383,11 @@ impl ScannerApp {
             duplex_front_count: None,
             duplex_reverse_backs: true,
             pdf_title: "Scanned Document".to_string(),
+            pdf_author: String::new(),
+            pdf_subject: String::new(),
+            pdf_keywords: String::new(),
+            pdf_user_password: String::new(),
+            pdf_owner_password: String::new(),
             pdf_quality: 85,
             pdf_page_size: PdfPageSize::Original,
             pdf_max_dpi: None,
@@ -315,6 +395,20 @@ impl ScannerApp {
             image_quality: 90,
             image_scope: ImageExportScope::AllPages,
             last_export_dir: settings.last_export_dir,
+            show_presets_dialog: false,
+            editing_preset_idx: Some(0),
+            show_print_dialog: false,
+            available_printers: Vec::new(),
+            selected_printer: None,
+            print_copies: 1,
+            show_batch_split_dialog: false,
+            split_by_blanks: true,
+            split_every_n: 2,
+            split_searchable: true,
+            watch_folder: settings.watch_folder,
+            paperless_url: settings.paperless_url.unwrap_or_default(),
+            paperless_token: settings.paperless_token.unwrap_or_default(),
+            paperless_tags: settings.paperless_tags,
             worker_status: None,
             ocr_engine: OcrEngine::Auto,
             ocr_languages_input: "en".to_string(),
@@ -338,6 +432,14 @@ impl ScannerApp {
             status_message: startup_status,
             progress_fraction: None,
             error_banner: None,
+            auto_check_updates: settings.auto_check_updates,
+            skipped_update_version: settings.skipped_update_version,
+            is_checking_updates: false,
+            is_updating: false,
+            update_check: None,
+            update_outcome: None,
+            update_banner_dismissed: false,
+            show_update_dialog: false,
             app_icon_tex,
             preview_source_cache: None,
             thumb_source_cache: HashMap::new(),
@@ -388,6 +490,8 @@ impl ScannerApp {
                 has_adf: true,
                 adf_source_name: Some("Automatic Document Feeder".to_string()),
                 flatbed_source_name: Some("Flatbed".to_string()),
+                max_width_mm: Some(215.9),
+                max_height_mm: Some(297.0),
             };
             app.selected_source = "Flatbed".to_string();
             app.selected_mode = "Color".to_string();
@@ -423,22 +527,24 @@ impl ScannerApp {
             return app;
         }
 
-        if !app.session.is_empty() && !has_saved {
-            app.status_message =
-                format!("Restored {} page(s) from last session", app.session.len());
-        }
-
         if has_saved {
             app.probe_selected_device(&cc.egui_ctx, true);
         } else {
             app.refresh_devices(&cc.egui_ctx);
         }
         app.refresh_worker_status(&cc.egui_ctx);
+        if app.auto_check_updates {
+            app.check_for_updates_async(&cc.egui_ctx, true);
+        }
         app
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.is_scanning || self.is_running_ocr || self.is_exporting || self.is_installing_ocr
+        self.is_scanning
+            || self.is_running_ocr
+            || self.is_exporting
+            || self.is_installing_ocr
+            || self.is_updating
     }
 
     pub(crate) fn current_device_name(&self) -> Option<&str> {
@@ -473,8 +579,99 @@ impl ScannerApp {
             ocr_confidence: Some(self.ocr_confidence),
             ocr_det_box_thresh: Some(self.ocr_det_box_thresh),
             ocr_scale: Some(self.ocr_scale),
+            auto_check_updates: self.auto_check_updates,
+            skipped_update_version: self.skipped_update_version.clone(),
+            watch_folder: self.watch_folder.clone(),
+            paperless_url: if self.paperless_url.trim().is_empty() {
+                None
+            } else {
+                Some(self.paperless_url.trim().to_string())
+            },
+            paperless_token: if self.paperless_token.trim().is_empty() {
+                None
+            } else {
+                Some(self.paperless_token.trim().to_string())
+            },
+            paperless_tags: self.paperless_tags.clone(),
         };
         let _ = save_settings(&settings);
+    }
+
+    pub(crate) fn check_for_updates_async(&mut self, ctx: &egui::Context, silent: bool) {
+        if self.is_checking_updates || self.is_updating {
+            return;
+        }
+        self.is_checking_updates = true;
+        if !silent {
+            self.error_banner = None;
+            self.status_message = "Checking GitHub Releases for updates...".to_string();
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = check_for_updates(CURRENT_VERSION).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::UpdateCheckFinished { silent, result });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_install_update(&mut self, ctx: &egui::Context) {
+        if self.is_updating {
+            return;
+        }
+        let Some(check) = self.update_check.clone() else {
+            return;
+        };
+        self.is_updating = true;
+        self.error_banner = None;
+        self.update_outcome = None;
+        self.status_message = format!("Downloading update v{}...", check.latest.version);
+
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = download_and_apply_update(&check, |msg| {
+                let _ = tx.send(WorkerEvent::UpdateProgress(msg.to_string()));
+                ctx.request_repaint();
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::UpdateInstallFinished(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn has_visible_update(&self) -> bool {
+        if self.update_banner_dismissed || self.update_outcome.is_some() {
+            return false;
+        }
+        let Some(ref check) = self.update_check else {
+            return false;
+        };
+        check.update_available
+            && self.skipped_update_version.as_deref() != Some(check.latest.version.as_str())
+    }
+
+    pub(crate) fn restart_application(&mut self, ctx: &egui::Context) {
+        let Some(exe) = self
+            .update_outcome
+            .as_ref()
+            .and_then(|o| o.restart_executable.clone())
+        else {
+            return;
+        };
+        match std::process::Command::new(&exe).spawn() {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(err) => {
+                self.error_banner = Some(format!(
+                    "Updated binary saved, but failed to relaunch '{}': {err}",
+                    exe.display()
+                ));
+            }
+        }
+    }
+
+    fn open_url_in_browser(url: &str) {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
     pub(crate) fn apply_preset(&mut self, idx: usize) {
@@ -619,6 +816,54 @@ impl ScannerApp {
     }
 
     pub(crate) fn start_scan(&mut self, ctx: &egui::Context) {
+        let batch_adf = self.is_adf_selected();
+        let dpi = self.selected_dpi;
+        self.start_scan_internal(ctx, batch_adf, dpi, None, false);
+    }
+
+    pub(crate) fn start_preview_scan(&mut self, ctx: &egui::Context) {
+        let dpi = if self.capabilities.resolutions.contains(&75) {
+            75
+        } else {
+            self.capabilities
+                .resolutions
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(150)
+        };
+        self.start_scan_internal(ctx, false, dpi, None, true);
+    }
+
+    pub(crate) fn start_region_scan(&mut self, ctx: &egui::Context, page_idx: usize) {
+        let Some(crop) = self
+            .session
+            .pages()
+            .get(page_idx)
+            .map(|p| p.transforms.crop.clamped())
+        else {
+            return;
+        };
+        let (bed_w, bed_h) = self.capabilities.bed_size_mm();
+        let region = ScanRegionMm {
+            left_mm: crop.left * bed_w,
+            top_mm: crop.top * bed_h,
+            width_mm: (1.0 - crop.left - crop.right).max(0.05) * bed_w,
+            height_mm: (1.0 - crop.top - crop.bottom).max(0.05) * bed_h,
+        };
+        self.crop_mode = false;
+        let dpi = self.selected_dpi;
+        self.start_scan_internal(ctx, false, dpi, Some(region), false);
+    }
+
+    fn start_scan_internal(
+        &mut self,
+        ctx: &egui::Context,
+        batch_adf: bool,
+        dpi: u32,
+        region: Option<ScanRegionMm>,
+        enter_crop_mode: bool,
+    ) {
         let Some(device) = self.current_device_name().map(str::to_string) else {
             self.error_banner =
                 Some("No scanner selected. Click Refresh or import an image/PDF.".into());
@@ -633,15 +878,33 @@ impl ScannerApp {
         self.error_banner = None;
         self.progress_fraction = None;
 
-        let batch_adf = self.is_adf_selected();
-        let dpi = self.selected_dpi;
-        let auto_deskew = self.pending_auto_deskew;
-        let auto_crop = self.pending_auto_crop;
-        let filter = self.pending_filter;
+        let auto_deskew = if enter_crop_mode {
+            false
+        } else {
+            self.pending_auto_deskew
+        };
+        let auto_crop = if enter_crop_mode {
+            false
+        } else {
+            self.pending_auto_crop
+        };
+        let filter = if enter_crop_mode {
+            None
+        } else {
+            self.pending_filter
+        };
+        let source = if enter_crop_mode {
+            self.capabilities
+                .flatbed_source_name
+                .clone()
+                .unwrap_or_else(|| self.selected_source.clone())
+        } else {
+            self.selected_source.clone()
+        };
 
         let config = ScanJobConfig {
             device,
-            source: Some(self.selected_source.clone()),
+            source: Some(source),
             mode: Some(self.selected_mode.clone()),
             dpi,
             batch_adf,
@@ -650,6 +913,7 @@ impl ScannerApp {
             } else {
                 None
             },
+            region,
         };
 
         let tx = self.tx.clone();
@@ -684,6 +948,7 @@ impl ScannerApp {
                             auto_deskew,
                             auto_crop,
                             filter,
+                            enter_crop_mode: false,
                         });
                         ctx_page.request_repaint();
                     },
@@ -704,7 +969,20 @@ impl ScannerApp {
             });
         } else {
             let dest = self.session.allocate_scan_path("png");
-            self.status_message = format!("Connecting to scanner & warming up ({dpi} DPI)...");
+            self.status_message = if enter_crop_mode {
+                format!("Acquiring {dpi} DPI preview...")
+            } else if region.is_some() {
+                format!("Scanning selected region ({dpi} DPI)...")
+            } else {
+                format!("Connecting to scanner & warming up ({dpi} DPI)...")
+            };
+            let label = if enter_crop_mode {
+                Some(format!("Preview ({dpi} DPI)"))
+            } else if region.is_some() {
+                Some(format!("Region Scan ({dpi} DPI)"))
+            } else {
+                None
+            };
             std::thread::spawn(move || {
                 let tx_prog = tx.clone();
                 let ctx_prog = ctx.clone();
@@ -726,10 +1004,11 @@ impl ScannerApp {
                         let _ = tx.send(WorkerEvent::PageScanned {
                             path,
                             dpi,
-                            label: None,
+                            label,
                             auto_deskew,
                             auto_crop,
                             filter,
+                            enter_crop_mode,
                         });
                         let _ = tx.send(WorkerEvent::ScanFinished(Ok(1)));
                     }
@@ -1329,24 +1608,12 @@ impl ScannerApp {
             self.save_current_settings();
         }
 
-        let rendered = match self.session.render_all() {
-            Ok(items) => items
-                .into_iter()
-                .map(|(image, dpi)| RenderedPage { image, dpi })
-                .collect::<Vec<_>>(),
-            Err(e) => {
-                self.error_banner = Some(format!("Failed to render pages: {e}"));
-                return;
-            }
+        let rendered = match self.render_all_or_report() {
+            Some(r) => r,
+            None => return,
         };
 
-        let opts = PdfExportOptions {
-            jpeg_quality: self.pdf_quality,
-            title: self.pdf_title.clone(),
-            creator: "GNOME Scanner".to_string(),
-            page_size: self.pdf_page_size,
-            max_dpi: self.pdf_max_dpi,
-        };
+        let opts = self.build_pdf_export_options();
         let ocr_clone = if searchable {
             self.ocr_result.clone()
         } else {
@@ -1480,6 +1747,8 @@ impl ScannerApp {
             "html" => ("Save HTML Document", "html"),
             "docx" => ("Save Word Document (.docx)", "docx"),
             "json" => ("Save Docling JSON", "json"),
+            "csv" => ("Export OCR Tables (.csv)", "csv"),
+            "xlsx" => ("Export OCR Tables (.xlsx)", "xlsx"),
             _ => return,
         };
         let default_name = suggest_export_filename(Some(&self.pdf_title), ext);
@@ -1508,6 +1777,8 @@ impl ScannerApp {
             "html" => export_html(ocr, &path),
             "docx" => export_docx_from_markdown(&ocr.markdown, &path),
             "json" => export_json(ocr, &path),
+            "csv" => export_tables_csv(ocr, &path).map(|_| ()),
+            "xlsx" => export_tables_xlsx(ocr, &path).map(|_| ()),
             _ => return,
         };
         match res {
@@ -1525,17 +1796,380 @@ impl ScannerApp {
         let Some(ref ocr) = self.ocr_result else {
             return;
         };
-        let first_line = ocr
-            .plain_text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("Scanned Document");
-        let clean: String = first_line.chars().take(60).collect();
-        if !clean.is_empty() {
-            self.pdf_title = clean;
-            self.status_message = format!("Updated document title to \"{}\"", self.pdf_title);
+        let meta = infer_smart_metadata_from_ocr(ocr);
+        self.pdf_title = meta.suggested_title;
+        if self.pdf_keywords.trim().is_empty() && !meta.tags.is_empty() {
+            self.pdf_keywords = meta.tags.join(", ");
         }
+        if self.paperless_tags.trim().is_empty() && !meta.tags.is_empty() {
+            self.paperless_tags = meta.tags.join(", ");
+        }
+        let date_note = meta
+            .detected_date
+            .map(|d| format!(" · date {d}"))
+            .unwrap_or_default();
+        self.status_message = format!("Smart-filled title \"{}\"{date_note}", self.pdf_title);
+    }
+
+    pub(crate) fn refresh_search_matches(&mut self) {
+        self.search_matches.clear();
+        self.search_match_idx = 0;
+        let needle = self.search_query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        if let Some(ref ocr) = self.ocr_result {
+            for p in &ocr.pages {
+                for (bi, block) in p.blocks.iter().enumerate() {
+                    if block.text.to_ascii_lowercase().contains(&needle) {
+                        self.search_matches.push((p.page_index, bi));
+                    }
+                }
+            }
+        }
+        if let Some(&(page_idx, block_idx)) = self.search_matches.first() {
+            self.selected_page = Some(page_idx);
+            self.selected_ocr_block = Some(block_idx);
+            self.show_ocr_overlay = true;
+        }
+    }
+
+    pub(crate) fn jump_to_search_match(&mut self, delta: isize) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len() as isize;
+        let next = ((self.search_match_idx as isize + delta).rem_euclid(len)) as usize;
+        self.search_match_idx = next;
+        let (page_idx, block_idx) = self.search_matches[next];
+        self.selected_page = Some(page_idx);
+        self.selected_ocr_block = Some(block_idx);
+        self.show_ocr_overlay = true;
+    }
+
+    pub(crate) fn add_page_annotation(
+        &mut self,
+        page_idx: usize,
+        kind: AnnotationKind,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        if w < 0.005 || h < 0.005 {
+            return;
+        }
+        self.session.record_undo_point();
+        self.annotation_counter += 1;
+        let id = format!("ann_{}", self.annotation_counter);
+        if let Some(page) = self.session.pages_mut().get_mut(page_idx) {
+            page.transforms.annotations.push(PageAnnotation {
+                id,
+                kind,
+                x: x.clamp(0.0, 1.0),
+                y: y.clamp(0.0, 1.0),
+                w: w.clamp(0.005, 1.0),
+                h: h.clamp(0.005, 1.0),
+            });
+        }
+        let _ = self.session.save_manifest();
+        self.invalidate_ocr();
+        self.status_message = format!("Added {} annotation", kind.label());
+    }
+
+    pub(crate) fn build_pdf_export_options(&self) -> PdfExportOptions {
+        PdfExportOptions {
+            jpeg_quality: self.pdf_quality,
+            title: self.pdf_title.clone(),
+            author: self.pdf_author.clone(),
+            subject: self.pdf_subject.clone(),
+            keywords: self.pdf_keywords.clone(),
+            creator: "GNOME Scanner".to_string(),
+            page_size: self.pdf_page_size,
+            max_dpi: self.pdf_max_dpi,
+            user_password: (!self.pdf_user_password.trim().is_empty())
+                .then(|| self.pdf_user_password.clone()),
+            owner_password: (!self.pdf_owner_password.trim().is_empty())
+                .then(|| self.pdf_owner_password.clone()),
+        }
+    }
+
+    fn render_all_or_report(&mut self) -> Option<Vec<RenderedPage>> {
+        match self.session.render_all() {
+            Ok(items) => Some(
+                items
+                    .into_iter()
+                    .map(|(image, dpi)| RenderedPage { image, dpi })
+                    .collect(),
+            ),
+            Err(e) => {
+                self.error_banner = Some(format!("Failed to render pages: {e}"));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn export_split_pdfs_dialog(&mut self, ctx: &egui::Context) {
+        if self.session.is_empty() {
+            return;
+        }
+        let batches = if self.split_by_blanks {
+            match self.session.split_batches_by_blank_pages(0.004) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.error_banner = Some(format!("Failed to analyze blank separators: {e}"));
+                    return;
+                }
+            }
+        } else {
+            self.session
+                .split_batches_by_fixed_count(self.split_every_n)
+        };
+        if batches.is_empty() {
+            self.error_banner = Some("No non-blank batches detected to export.".into());
+            return;
+        }
+
+        let mut dialog = rfd::FileDialog::new().set_title("Choose Folder for Split PDFs");
+        if let Some(ref dir) = self.last_export_dir {
+            if dir.is_dir() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+        let Some(dir) = dialog.pick_folder() else {
+            return;
+        };
+        self.last_export_dir = Some(dir.clone());
+        self.save_current_settings();
+
+        let Some(all_pages) = self.render_all_or_report() else {
+            return;
+        };
+        let opts = self.build_pdf_export_options();
+        let ocr_opt = if self.split_searchable {
+            self.ocr_result.clone()
+        } else {
+            None
+        };
+        let base_stem = suggest_export_filename(Some(&self.pdf_title), "pdf")
+            .trim_end_matches(".pdf")
+            .to_string();
+
+        self.is_exporting = true;
+        self.status_message = format!("Splitting into {} PDF file(s)...", batches.len());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let mut exported = 0usize;
+            let mut err_msg = None;
+            for (bi, indices) in batches.iter().enumerate() {
+                let batch_pages: Vec<RenderedPage> = indices
+                    .iter()
+                    .filter_map(|&idx| all_pages.get(idx).cloned())
+                    .collect();
+                if batch_pages.is_empty() {
+                    continue;
+                }
+                let out_path = dir.join(format!("{base_stem}_part_{:02}.pdf", bi + 1));
+                let res = if let Some(ref ocr) = ocr_opt {
+                    let remapped = scanner_core::OcrResult {
+                        markdown: ocr.markdown.clone(),
+                        plain_text: ocr.plain_text.clone(),
+                        html: ocr.html.clone(),
+                        docling_json: ocr.docling_json.clone(),
+                        pages: indices
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(new_i, &old_i)| {
+                                ocr.pages.iter().find(|p| p.page_index == old_i).map(|p| {
+                                    let mut cloned = p.clone();
+                                    cloned.page_index = new_i;
+                                    cloned
+                                })
+                            })
+                            .collect(),
+                    };
+                    export_searchable_pdf(&batch_pages, &remapped, &out_path, &opts)
+                } else {
+                    export_pdf(&batch_pages, &out_path, &opts)
+                };
+                if let Err(e) = res {
+                    err_msg = Some(e.to_string());
+                    break;
+                }
+                exported += 1;
+            }
+            let msg = match err_msg {
+                Some(e) => Err(e),
+                None => Ok(format!(
+                    "Exported {exported} split PDF(s) to {}",
+                    dir.display()
+                )),
+            };
+            let _ = tx.send(WorkerEvent::ExportFinished(msg));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn open_print_dialog(&mut self) {
+        self.available_printers = list_printers();
+        self.show_print_dialog = true;
+    }
+
+    pub(crate) fn start_print_pdf(&mut self, ctx: &egui::Context) {
+        let Some(rendered) = self.render_all_or_report() else {
+            return;
+        };
+        let opts = self.build_pdf_export_options();
+        let ocr_clone = self.ocr_result.clone();
+        let printer = self.selected_printer.clone();
+        let copies = self.print_copies;
+
+        self.is_exporting = true;
+        self.status_message = "Preparing document for printing...".to_string();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = (|| -> scanner_core::Result<String> {
+                let tmp = tempfile::tempdir()?;
+                let pdf_path = tmp.path().join("print_job.pdf");
+                match ocr_clone {
+                    Some(ref ocr) => export_searchable_pdf(&rendered, ocr, &pdf_path, &opts)?,
+                    None => export_pdf(&rendered, &pdf_path, &opts)?,
+                }
+                print_pdf(&pdf_path, printer.as_deref(), copies)?;
+                Ok(format!(
+                    "Sent print job ({copies} cop{}) to {}",
+                    if copies == 1 { "y" } else { "ies" },
+                    printer.as_deref().unwrap_or("default printer")
+                ))
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_email_pdf(&mut self, ctx: &egui::Context) {
+        let Some(rendered) = self.render_all_or_report() else {
+            return;
+        };
+        let opts = self.build_pdf_export_options();
+        let ocr_clone = self.ocr_result.clone();
+        let subject = self.pdf_title.clone();
+        let filename = self
+            .ocr_result
+            .as_ref()
+            .map(|o| infer_smart_metadata_from_ocr(o).suggested_filename)
+            .unwrap_or_else(|| suggest_export_filename(Some(&self.pdf_title), "pdf"));
+
+        self.is_exporting = true;
+        self.status_message = "Preparing PDF for email attachment...".to_string();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = (|| -> scanner_core::Result<String> {
+                let out_dir = std::env::temp_dir().join("gnome-scanner-share");
+                std::fs::create_dir_all(&out_dir)?;
+                let pdf_path = out_dir.join(filename);
+                match ocr_clone {
+                    Some(ref ocr) => export_searchable_pdf(&rendered, ocr, &pdf_path, &opts)?,
+                    None => export_pdf(&rendered, &pdf_path, &opts)?,
+                }
+                compose_email_with_attachment(&pdf_path, &subject)?;
+                Ok(format!("Opened email draft with {}", pdf_path.display()))
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_send_to_watch_folder(&mut self, ctx: &egui::Context) {
+        let Some(watch_dir) = self.watch_folder.clone() else {
+            self.error_banner =
+                Some("Configure a Watch Folder in Export settings first.".to_string());
+            return;
+        };
+        let Some(rendered) = self.render_all_or_report() else {
+            return;
+        };
+        let opts = self.build_pdf_export_options();
+        let ocr_clone = self.ocr_result.clone();
+        let filename = self
+            .ocr_result
+            .as_ref()
+            .map(|o| infer_smart_metadata_from_ocr(o).suggested_filename)
+            .unwrap_or_else(|| suggest_export_filename(Some(&self.pdf_title), "pdf"));
+
+        self.is_exporting = true;
+        self.status_message = format!("Sending PDF to {}...", watch_dir.display());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = (|| -> scanner_core::Result<String> {
+                let tmp = tempfile::tempdir()?;
+                let tmp_pdf = tmp.path().join("watch_out.pdf");
+                match ocr_clone {
+                    Some(ref ocr) => export_searchable_pdf(&rendered, ocr, &tmp_pdf, &opts)?,
+                    None => export_pdf(&rendered, &tmp_pdf, &opts)?,
+                }
+                let final_path = export_to_watch_folder(&tmp_pdf, &watch_dir, &filename)?;
+                Ok(format!(
+                    "Sent PDF to watch folder: {}",
+                    final_path.display()
+                ))
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_upload_paperless(&mut self, ctx: &egui::Context) {
+        let url = self.paperless_url.trim().to_string();
+        let token = self.paperless_token.trim().to_string();
+        if url.is_empty() || token.is_empty() {
+            self.error_banner =
+                Some("Set Paperless-ngx Server URL and API Token in Export settings first.".into());
+            return;
+        }
+        let Some(rendered) = self.render_all_or_report() else {
+            return;
+        };
+        let opts = self.build_pdf_export_options();
+        let ocr_clone = self.ocr_result.clone();
+        let title = (!self.pdf_title.trim().is_empty()).then(|| self.pdf_title.clone());
+        let tags: Vec<String> = self
+            .paperless_tags
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        self.is_exporting = true;
+        self.status_message = format!("Uploading PDF to {url}...");
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = (|| -> scanner_core::Result<String> {
+                let tmp = tempfile::tempdir()?;
+                let tmp_pdf = tmp.path().join("paperless_upload.pdf");
+                match ocr_clone {
+                    Some(ref ocr) => export_searchable_pdf(&rendered, ocr, &tmp_pdf, &opts)?,
+                    None => export_pdf(&rendered, &tmp_pdf, &opts)?,
+                }
+                upload_to_paperless_ngx(&tmp_pdf, &url, &token, title.as_deref(), &tags)
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            ctx.request_repaint();
+        });
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -1631,6 +2265,7 @@ impl ScannerApp {
                     auto_deskew,
                     auto_crop,
                     filter,
+                    enter_crop_mode,
                 } => {
                     self.scan_progress = None;
                     if let Ok(idx) = self.session.add_page_from_file(path, dpi, label) {
@@ -1647,9 +2282,17 @@ impl ScannerApp {
                         }
                         let _ = self.session.save_manifest();
                         self.selected_page = Some(idx);
+                        if enter_crop_mode {
+                            self.crop_mode = true;
+                            self.dewarp_mode = false;
+                            self.annotation_tool = AnnotationTool::None;
+                        }
                         self.invalidate_ocr();
-                        self.status_message =
-                            format!("Scanned page {} ({} total)", idx + 1, self.session.len());
+                        self.status_message = if enter_crop_mode {
+                            "Preview ready — adjust crop box then click 'Scan Region'".to_string()
+                        } else {
+                            format!("Scanned page {} ({} total)", idx + 1, self.session.len())
+                        };
                     }
                 }
                 WorkerEvent::ScanFinished(res) => {
@@ -1785,12 +2428,57 @@ impl ScannerApp {
                         }
                     }
                 }
+                WorkerEvent::UpdateCheckFinished { silent, result } => {
+                    self.is_checking_updates = false;
+                    match result {
+                        Ok(check) => {
+                            if check.update_available {
+                                self.update_banner_dismissed = false;
+                                if !silent {
+                                    self.status_message = format!(
+                                        "Update available: v{} (current v{})",
+                                        check.latest.version, check.current_version
+                                    );
+                                }
+                            } else if !silent {
+                                self.status_message =
+                                    format!("Already up to date (v{})", check.current_version);
+                            }
+                            self.update_check = Some(check);
+                        }
+                        Err(err) => {
+                            if !silent {
+                                self.error_banner = Some(format!("Update check failed: {err}"));
+                                self.status_message = "Update check failed".to_string();
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::UpdateProgress(msg) => {
+                    self.status_message = msg;
+                }
+                WorkerEvent::UpdateInstallFinished(res) => {
+                    self.is_updating = false;
+                    match res {
+                        Ok(outcome) => {
+                            self.status_message = outcome.message.clone();
+                            self.update_outcome = Some(outcome);
+                            self.error_banner = None;
+                        }
+                        Err(err) => {
+                            self.error_banner = Some(err);
+                            self.status_message = "Update failed".to_string();
+                        }
+                    }
+                }
             }
         }
     }
 
     pub(crate) fn is_editing_interactively(&self) -> bool {
-        self.active_crop_handle.is_some() || self.is_dragging_slider
+        self.active_crop_handle.is_some()
+            || self.active_dewarp_corner.is_some()
+            || self.is_dragging_slider
     }
 
     fn ensure_preview_sources(
@@ -1896,6 +2584,9 @@ impl ScannerApp {
         let page = self.session.pages().get(page_idx)?.clone();
         let mut uncropped_t = page.transforms.clone();
         uncropped_t.crop = Default::default();
+        if self.dewarp_mode {
+            uncropped_t.perspective = Default::default();
+        }
         let want_draft = self.is_editing_interactively();
 
         if let Some((ref cached_id, ref cached_t, cached_draft, ref handle, dims)) =
@@ -1989,6 +2680,7 @@ impl ScannerApp {
             ctrl_enter,
             ctrl_o,
             ctrl_s,
+            ctrl_f,
             ctrl_z,
             ctrl_shift_z,
             ctrl_y,
@@ -2001,6 +2693,7 @@ impl ScannerApp {
                 ctrl && i.key_pressed(egui::Key::Enter),
                 ctrl && i.key_pressed(egui::Key::O),
                 ctrl && i.key_pressed(egui::Key::S),
+                ctrl && i.key_pressed(egui::Key::F),
                 ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
                 ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z),
                 ctrl && i.key_pressed(egui::Key::Y),
@@ -2016,6 +2709,11 @@ impl ScannerApp {
             self.import_files_dialog();
         } else if ctrl_s && !self.session.is_empty() && !self.is_busy() {
             self.export_pdf_dialog(ctx, self.ocr_result.is_some());
+        } else if ctrl_f && self.ocr_result.is_some() {
+            self.show_search_bar = !self.show_search_bar;
+            if self.show_search_bar {
+                self.show_ocr_overlay = true;
+            }
         } else if ctrl_shift_z || ctrl_y {
             if !wants_text && !self.is_busy() {
                 self.perform_redo();
@@ -2052,6 +2750,10 @@ impl ScannerApp {
             self.selected_ocr_block = None;
             self.dragging_ocr_block = None;
             self.crop_mode = false;
+            self.dewarp_mode = false;
+            self.annotation_tool = AnnotationTool::None;
+            self.drawing_annotation = None;
+            self.show_search_bar = false;
             return;
         }
 
@@ -2150,6 +2852,7 @@ impl ScannerApp {
                     .map(|p| p.name.as_str())
                     .unwrap_or("Presets");
                 let mut picked_preset: Option<usize> = None;
+                let mut open_presets_mgr = false;
                 egui::ComboBox::from_id_salt("preset_combo")
                     .width(135.0)
                     .selected_text(preset_label)
@@ -2162,9 +2865,16 @@ impl ScannerApp {
                                 picked_preset = Some(idx);
                             }
                         }
+                        ui.separator();
+                        if ui.button("Manage Presets...").clicked() {
+                            open_presets_mgr = true;
+                        }
                     });
                 if let Some(idx) = picked_preset {
                     self.apply_preset(idx);
+                }
+                if open_presets_mgr {
+                    self.show_presets_dialog = true;
                 }
 
                 // Device selector
@@ -2293,6 +3003,17 @@ impl ScannerApp {
                     {
                         self.start_scan(ctx);
                     }
+                    if !self.is_adf_selected()
+                        && ui
+                            .add_enabled(
+                                !self.is_busy() && self.selected_device_idx.is_some(),
+                                egui::Button::new("Preview"),
+                            )
+                            .on_hover_text("Fast 75 DPI flatbed preview scan to select a region")
+                            .clicked()
+                    {
+                        self.start_preview_scan(ctx);
+                    }
                 }
 
                 if ui
@@ -2347,6 +3068,31 @@ impl ScannerApp {
                     {
                         self.show_inspector = !self.show_inspector;
                     }
+                    let available_ver = self
+                        .update_check
+                        .as_ref()
+                        .filter(|c| c.update_available && self.update_outcome.is_none())
+                        .map(|c| c.latest.version.clone());
+                    if let Some(ver) = available_ver {
+                        let upd_btn = egui::Button::new(
+                            egui::RichText::new(format!("Update v{ver}"))
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(38, 162, 105));
+                        if ui
+                            .add(upd_btn)
+                            .on_hover_text("New release available on GitHub — click for details")
+                            .clicked()
+                        {
+                            self.show_update_dialog = true;
+                        }
+                    } else if ui
+                        .button(format!("v{CURRENT_VERSION}"))
+                        .on_hover_text("Check for updates & release info")
+                        .clicked()
+                    {
+                        self.show_update_dialog = true;
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -2355,6 +3101,62 @@ impl ScannerApp {
 
     fn render_status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            if let Some(outcome) = self.update_outcome.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(46, 194, 126), &outcome.message);
+                    if outcome.installed_in_place
+                        && outcome.restart_executable.is_some()
+                        && ui
+                            .small_button("Restart Now")
+                            .on_hover_text("Launch the updated executable")
+                            .clicked()
+                    {
+                        self.restart_application(ctx);
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        self.update_outcome = None;
+                    }
+                });
+                ui.separator();
+            } else if self.has_visible_update() {
+                if let Some(check) = self.update_check.clone() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(46, 194, 126),
+                            format!(
+                                "Update available: v{} (current v{})",
+                                check.latest.version, check.current_version
+                            ),
+                        );
+                        let action_label = if check.install_method.supports_in_place_update() {
+                            "Update Now"
+                        } else {
+                            "Download Package"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.is_updating && check.recommended_asset.is_some(),
+                                egui::Button::new(action_label).small(),
+                            )
+                            .clicked()
+                        {
+                            self.start_install_update(ctx);
+                        }
+                        if ui.small_button("Details").clicked() {
+                            self.show_update_dialog = true;
+                        }
+                        if ui.small_button("Skip").clicked() {
+                            self.skipped_update_version = Some(check.latest.version.clone());
+                            self.save_current_settings();
+                        }
+                        if ui.small_button("Dismiss").clicked() {
+                            self.update_banner_dismissed = true;
+                        }
+                    });
+                    ui.separator();
+                }
+            }
+
             if let Some(err) = self.error_banner.clone() {
                 ui.horizontal(|ui| {
                     ui.colored_label(
@@ -2405,6 +3207,148 @@ impl ScannerApp {
                 }
             });
         });
+    }
+
+    fn render_update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_update_dialog {
+            return;
+        }
+        let mut open = self.show_update_dialog;
+        let mut check_now = false;
+        let mut install_now = false;
+        let mut restart_now = false;
+        let mut open_url: Option<String> = None;
+
+        egui::Window::new("Software Updates")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                let install_label = self
+                    .update_check
+                    .as_ref()
+                    .map(|c| c.install_method.label())
+                    .unwrap_or_else(|| detect_install_method().label());
+                ui.label(format!("Current version: v{CURRENT_VERSION}"));
+                ui.small(format!("Detected install method: {install_label}"));
+                ui.add_space(6.0);
+
+                if ui
+                    .checkbox(
+                        &mut self.auto_check_updates,
+                        "Automatically check GitHub Releases on startup",
+                    )
+                    .changed()
+                {
+                    self.save_current_settings();
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.is_checking_updates && !self.is_updating,
+                            egui::Button::new("Check Now"),
+                        )
+                        .clicked()
+                    {
+                        check_now = true;
+                    }
+                    if self.is_checking_updates || self.is_updating {
+                        ui.spinner();
+                        ui.label(&self.status_message);
+                    }
+                });
+
+                ui.separator();
+
+                if let Some(ref outcome) = self.update_outcome {
+                    ui.colored_label(egui::Color32::from_rgb(46, 194, 126), &outcome.message);
+                    if outcome.installed_in_place && outcome.restart_executable.is_some() {
+                        ui.add_space(6.0);
+                        if ui.button("Restart Now").clicked() {
+                            restart_now = true;
+                        }
+                    }
+                } else if let Some(ref check) = self.update_check {
+                    if check.update_available {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(46, 194, 126),
+                            format!(
+                                "New release available: v{} ({})",
+                                check.latest.version, check.latest.tag_name
+                            ),
+                        );
+                        if let Some(ref asset) = check.recommended_asset {
+                            ui.small(format!(
+                                "Package: {} ({:.1} MB)",
+                                asset.name,
+                                asset.size as f64 / (1024.0 * 1024.0)
+                            ));
+                        }
+                        if !check.latest.body.trim().is_empty() {
+                            ui.add_space(6.0);
+                            ui.strong("Release Notes");
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    ui.label(&check.latest.body);
+                                });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let label = if check.install_method.supports_in_place_update() {
+                                "Update Now"
+                            } else {
+                                "Download Package"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !self.is_updating && check.recommended_asset.is_some(),
+                                    egui::Button::new(label),
+                                )
+                                .clicked()
+                            {
+                                install_now = true;
+                            }
+                            if ui.button("Open GitHub Releases").clicked() {
+                                open_url = Some(check.latest.html_url.clone());
+                            }
+                        });
+                    } else {
+                        ui.label(format!(
+                            "You are up to date (latest: v{}).",
+                            check.latest.version
+                        ));
+                        if ui.button("Open GitHub Releases").clicked() {
+                            open_url = Some(check.latest.html_url.clone());
+                        }
+                    }
+                } else {
+                    ui.small("Click Check Now to query GitHub Releases.");
+                    if ui.button("Open GitHub Releases").clicked() {
+                        open_url = Some(format!(
+                            "https://github.com/{}/releases",
+                            scanner_core::target_github_repo()
+                        ));
+                    }
+                }
+            });
+
+        self.show_update_dialog = open;
+        if check_now {
+            self.check_for_updates_async(ctx, false);
+        }
+        if install_now {
+            self.start_install_update(ctx);
+        }
+        if restart_now {
+            self.restart_application(ctx);
+        }
+        if let Some(url) = open_url {
+            Self::open_url_in_browser(&url);
+        }
     }
 }
 
@@ -2495,6 +3439,8 @@ impl eframe::App for ScannerApp {
         self.is_dragging_slider = false;
         ui_inspector::render(self, ctx);
         ui_canvas::render(self, ctx);
+        self.render_update_dialog(ctx);
+        ui_dialogs::render_all(self, ctx);
         self.handle_dropped_files(ctx);
 
         if let Some(ref mut demo) = self.demo_capture_state {

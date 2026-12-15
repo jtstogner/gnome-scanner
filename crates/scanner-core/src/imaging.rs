@@ -127,6 +127,81 @@ impl ContentPatch {
     }
 }
 
+/// Style of manual annotation box drawn on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AnnotationKind {
+    #[default]
+    RedactBlack,
+    ErasePaper,
+    HighlightYellow,
+}
+
+impl AnnotationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RedactBlack => "Redact (Black)",
+            Self::ErasePaper => "Erase (Paper)",
+            Self::HighlightYellow => "Highlight (Yellow)",
+        }
+    }
+}
+
+/// Normalized rectangle annotation applied non-destructively during rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageAnnotation {
+    pub id: String,
+    pub kind: AnnotationKind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Normalized 4-corner perspective quad (`[x, y]` in `0.0..=1.0`, TL -> TR -> BR -> BL).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PerspectiveQuad {
+    pub tl: [f32; 2],
+    pub tr: [f32; 2],
+    pub br: [f32; 2],
+    pub bl: [f32; 2],
+}
+
+impl Default for PerspectiveQuad {
+    fn default() -> Self {
+        Self {
+            tl: [0.0, 0.0],
+            tr: [1.0, 0.0],
+            br: [1.0, 1.0],
+            bl: [0.0, 1.0],
+        }
+    }
+}
+
+impl PerspectiveQuad {
+    pub fn is_identity(&self) -> bool {
+        let d = Self::default();
+        let eps = 0.002;
+        (self.tl[0] - d.tl[0]).abs() <= eps
+            && (self.tl[1] - d.tl[1]).abs() <= eps
+            && (self.tr[0] - d.tr[0]).abs() <= eps
+            && (self.tr[1] - d.tr[1]).abs() <= eps
+            && (self.br[0] - d.br[0]).abs() <= eps
+            && (self.br[1] - d.br[1]).abs() <= eps
+            && (self.bl[0] - d.bl[0]).abs() <= eps
+            && (self.bl[1] - d.bl[1]).abs() <= eps
+    }
+
+    pub fn clamped(self) -> Self {
+        let c = |pt: [f32; 2]| [pt[0].clamp(0.0, 1.0), pt[1].clamp(0.0, 1.0)];
+        Self {
+            tl: c(self.tl),
+            tr: c(self.tr),
+            br: c(self.br),
+            bl: c(self.bl),
+        }
+    }
+}
+
 /// Non-destructive per-page transform pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +209,7 @@ pub struct PageTransforms {
     pub rotation: Rotation,
     /// Fine straightening angle in degrees (`-15.0..=15.0`).
     pub deskew_degrees: f32,
+    pub perspective: PerspectiveQuad,
     pub crop: CropRect,
     /// Brightness adjustment in `-100..=100`.
     pub brightness: i32,
@@ -141,11 +217,17 @@ pub struct PageTransforms {
     pub contrast: f32,
     /// Stretch luma histogram (1st..99th percentile).
     pub auto_contrast: bool,
+    /// 3x3 median despeckle filter for scanner dust.
+    pub despeckle: bool,
+    /// Background bleed-through cleanup strength (`0.0..=1.0`).
+    pub bleed_through: f32,
     /// Sharpen strength in `0.0..=2.0`.
     pub sharpen: f32,
     pub filter: ColorFilter,
     /// Visual move/erase cleanup patches derived from OCR content blocks.
     pub content_patches: Vec<ContentPatch>,
+    /// Manual redaction, paper-erase, and highlight rectangles.
+    pub annotations: Vec<PageAnnotation>,
 }
 
 impl Default for PageTransforms {
@@ -153,13 +235,17 @@ impl Default for PageTransforms {
         Self {
             rotation: Rotation::Deg0,
             deskew_degrees: 0.0,
+            perspective: PerspectiveQuad::default(),
             crop: CropRect::default(),
             brightness: 0,
             contrast: 0.0,
             auto_contrast: false,
+            despeckle: false,
+            bleed_through: 0.0,
             sharpen: 0.0,
             filter: ColorFilter::Original,
             content_patches: Vec::new(),
+            annotations: Vec::new(),
         }
     }
 }
@@ -216,6 +302,11 @@ pub fn apply_rotation_and_deskew(
 pub fn apply_transforms(source: &DynamicImage, transforms: &PageTransforms) -> DynamicImage {
     let mut img = apply_rotation_and_deskew(source, transforms);
 
+    let quad = transforms.perspective.clamped();
+    if !quad.is_identity() {
+        img = apply_perspective_dewarp(&img, &quad);
+    }
+
     let crop = transforms.crop.clamped();
     if !crop.is_identity() {
         let (w, h) = img.dimensions();
@@ -240,6 +331,14 @@ pub fn apply_transforms(source: &DynamicImage, transforms: &PageTransforms) -> D
         img = apply_auto_contrast(&img);
     }
 
+    if transforms.despeckle {
+        img = apply_despeckle(&img);
+    }
+
+    if transforms.bleed_through > 0.01 {
+        img = apply_bleed_through(&img, transforms.bleed_through.clamp(0.0, 1.0));
+    }
+
     if transforms.sharpen > 0.05 {
         let sigma = (0.6 + transforms.sharpen * 0.7).clamp(0.5, 2.5);
         let threshold = 4;
@@ -256,7 +355,246 @@ pub fn apply_transforms(source: &DynamicImage, transforms: &PageTransforms) -> D
         out = apply_content_patches(&out, &transforms.content_patches);
     }
 
+    if !transforms.annotations.is_empty() {
+        out = apply_annotations(&out, &transforms.annotations);
+    }
+
     out
+}
+
+fn solve_homography(src: [[f64; 2]; 4], dst: [[f64; 2]; 4]) -> Option<[f64; 9]> {
+    let mut a = [[0.0f64; 9]; 8];
+    for (i, (&[sx, sy], &[dx, dy])) in src.iter().zip(dst.iter()).enumerate() {
+        let r0 = i * 2;
+        let r1 = i * 2 + 1;
+        a[r0] = [sx, sy, 1.0, 0.0, 0.0, 0.0, -dx * sx, -dx * sy, dx];
+        a[r1] = [0.0, 0.0, 0.0, sx, sy, 1.0, -dy * sx, -dy * sy, dy];
+    }
+
+    for col in 0..8 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for (row, rdata) in a.iter().enumerate().skip(col + 1) {
+            let v = rdata[col].abs();
+            if v > best {
+                best = v;
+                pivot = row;
+            }
+        }
+        if best < 1e-10 {
+            return None;
+        }
+        a.swap(col, pivot);
+        let div = a[col][col];
+        for val in &mut a[col][col..] {
+            *val /= div;
+        }
+        let pivot_row = a[col];
+        for (row, rdata) in a.iter_mut().enumerate() {
+            if row == col {
+                continue;
+            }
+            let factor = rdata[col];
+            if factor.abs() > 1e-12 {
+                for (dst, src) in rdata[col..].iter_mut().zip(&pivot_row[col..]) {
+                    *dst -= factor * src;
+                }
+            }
+        }
+    }
+
+    Some([
+        a[0][8], a[1][8], a[2][8], a[3][8], a[4][8], a[5][8], a[6][8], a[7][8], 1.0,
+    ])
+}
+
+/// Rectifies a 4-corner perspective quad (`tl`, `tr`, `br`, `bl` in `0.0..=1.0`) back to a rectangle.
+pub fn apply_perspective_dewarp(img: &DynamicImage, quad: &PerspectiveQuad) -> DynamicImage {
+    let quad = quad.clamped();
+    if quad.is_identity() {
+        return img.clone();
+    }
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 4 || h < 4 {
+        return img.clone();
+    }
+
+    let fw = (w - 1) as f64;
+    let fh = (h - 1) as f64;
+    let dst_rect = [[0.0, 0.0], [fw, 0.0], [fw, fh], [0.0, fh]];
+    let src_quad = [
+        [f64::from(quad.tl[0]) * fw, f64::from(quad.tl[1]) * fh],
+        [f64::from(quad.tr[0]) * fw, f64::from(quad.tr[1]) * fh],
+        [f64::from(quad.br[0]) * fw, f64::from(quad.br[1]) * fh],
+        [f64::from(quad.bl[0]) * fw, f64::from(quad.bl[1]) * fh],
+    ];
+
+    let Some(hm) = solve_homography(dst_rect, src_quad) else {
+        return img.clone();
+    };
+
+    let mut out = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+    let src_raw = rgb.as_raw();
+    let dst_raw = out.as_mut();
+    let stride = w as usize * 3;
+    let max_x = (w - 1) as i32;
+    let max_y = (h - 1) as i32;
+
+    for y in 0..h {
+        let fy_out = f64::from(y);
+        let row_off = y as usize * stride;
+        for x in 0..w {
+            let fx_out = f64::from(x);
+            let denom = hm[6] * fx_out + hm[7] * fy_out + hm[8];
+            if denom.abs() < 1e-8 {
+                continue;
+            }
+            let sx = ((hm[0] * fx_out + hm[1] * fy_out + hm[2]) / denom) as f32;
+            let sy = ((hm[3] * fx_out + hm[4] * fy_out + hm[5]) / denom) as f32;
+            if sx < 0.0 || sy < 0.0 || sx > max_x as f32 || sy > max_y as f32 {
+                continue;
+            }
+
+            let x0 = (sx.floor() as i32).clamp(0, max_x) as u32;
+            let y0 = (sy.floor() as i32).clamp(0, max_y) as u32;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let inv_fx = 1.0 - fx;
+            let inv_fy = 1.0 - fy;
+
+            let i00 = y0 as usize * stride + x0 as usize * 3;
+            let i10 = y0 as usize * stride + x1 as usize * 3;
+            let i01 = y1 as usize * stride + x0 as usize * 3;
+            let i11 = y1 as usize * stride + x1 as usize * 3;
+            let dst_off = row_off + x as usize * 3;
+
+            for c in 0..3 {
+                let top = f32::from(src_raw[i00 + c]) * inv_fx + f32::from(src_raw[i10 + c]) * fx;
+                let bot = f32::from(src_raw[i01 + c]) * inv_fx + f32::from(src_raw[i11 + c]) * fx;
+                let val = top * inv_fy + bot * fy;
+                dst_raw[dst_off + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    DynamicImage::ImageRgb8(out)
+}
+
+/// Applies a fast 3x3 median despeckle filter to suppress isolated scanner dust specks.
+pub fn apply_despeckle(img: &DynamicImage) -> DynamicImage {
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 3 || h < 3 {
+        return img.clone();
+    }
+    let src = rgb.as_raw();
+    let mut out = rgb.clone();
+    let dst = out.as_mut();
+    let stride = w as usize * 3;
+
+    for y in 1..(h as usize - 1) {
+        let row_prev = (y - 1) * stride;
+        let row_curr = y * stride;
+        let row_next = (y + 1) * stride;
+        for x in 1..(w as usize - 1) {
+            let x_prev = (x - 1) * 3;
+            let x_curr = x * 3;
+            let x_next = (x + 1) * 3;
+            for c in 0..3 {
+                let mut vals = [
+                    src[row_prev + x_prev + c],
+                    src[row_prev + x_curr + c],
+                    src[row_prev + x_next + c],
+                    src[row_curr + x_prev + c],
+                    src[row_curr + x_curr + c],
+                    src[row_curr + x_next + c],
+                    src[row_next + x_prev + c],
+                    src[row_next + x_curr + c],
+                    src[row_next + x_next + c],
+                ];
+                vals.sort_unstable();
+                dst[row_curr + x_curr + c] = vals[4];
+            }
+        }
+    }
+
+    DynamicImage::ImageRgb8(out)
+}
+
+/// Suppresses faint show-through / bleed-through from thin double-sided paper.
+pub fn apply_bleed_through(img: &DynamicImage, strength: f32) -> DynamicImage {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.01 {
+        return img.clone();
+    }
+    let mut rgb = img.to_rgb8();
+    // Cutoff lifts faint gray/pastel bleed-through toward crisp white while keeping darker text ink.
+    let cutoff = 238.0 - s * 78.0;
+    let ramp = ((255.0 - cutoff) * 0.55).max(1.0);
+
+    for px in rgb.as_mut().chunks_exact_mut(3) {
+        let lum = 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+        if lum >= cutoff {
+            let t = ((lum - cutoff) / ramp).clamp(0.0, 1.0);
+            let boost = t * (0.75 + 0.25 * s);
+            for c in px.iter_mut() {
+                let cur = f32::from(*c);
+                *c = (cur + (255.0 - cur) * boost).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    DynamicImage::ImageRgb8(rgb)
+}
+
+/// Applies manual redaction, paper-erase, and yellow highlight annotations onto `img`.
+pub fn apply_annotations(img: &DynamicImage, annotations: &[PageAnnotation]) -> DynamicImage {
+    if annotations.is_empty() {
+        return img.clone();
+    }
+    let mut rgb = img.to_rgb8();
+    let (img_w, img_h) = rgb.dimensions();
+
+    for ann in annotations {
+        let Some((x0, y0, pw, ph)) = norm_rect_to_px(ann.x, ann.y, ann.w, ann.h, img_w, img_h)
+        else {
+            continue;
+        };
+        match ann.kind {
+            AnnotationKind::RedactBlack => {
+                let black = Rgb([18, 18, 18]);
+                for py in y0..(y0 + ph) {
+                    for px in x0..(x0 + pw) {
+                        rgb.put_pixel(px, py, black);
+                    }
+                }
+            }
+            AnnotationKind::ErasePaper => {
+                let bg = sample_border_background(&rgb, x0, y0, pw, ph);
+                for py in y0..(y0 + ph) {
+                    for px in x0..(x0 + pw) {
+                        rgb.put_pixel(px, py, bg);
+                    }
+                }
+            }
+            AnnotationKind::HighlightYellow => {
+                for py in y0..(y0 + ph) {
+                    for px in x0..(x0 + pw) {
+                        let [r, g, b] = rgb.get_pixel(px, py).0;
+                        let hr = r;
+                        let hg = ((u16::from(g) * 242) / 255) as u8;
+                        let hb = ((u16::from(b) * 110) / 255) as u8;
+                        rgb.put_pixel(px, py, Rgb([hr, hg, hb]));
+                    }
+                }
+            }
+        }
+    }
+
+    DynamicImage::ImageRgb8(rgb)
 }
 
 fn norm_rect_to_px(
@@ -519,72 +857,211 @@ pub fn estimate_skew_angle(img: &DynamicImage) -> f32 {
     }
 }
 
-/// Detects dark scanner-bed borders or excessive uniform margins and returns a `CropRect`.
+fn rgb_max_diff(a: [u8; 3], b: [u8; 3]) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+}
+
+fn median_from_hist(hist: &[u32; 256], count: u32) -> u8 {
+    let target = count.div_ceil(2);
+    let mut acc = 0u32;
+    for (idx, &c) in hist.iter().enumerate() {
+        acc += c;
+        if acc >= target {
+            return idx as u8;
+        }
+    }
+    0
+}
+
+fn median_rgb_rect(rgb: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> [u8; 3] {
+    let mut hr = [0u32; 256];
+    let mut hg = [0u32; 256];
+    let mut hb = [0u32; 256];
+    let mut count = 0u32;
+
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let [r, g, b] = rgb.get_pixel(x, y).0;
+            hr[usize::from(r)] += 1;
+            hg[usize::from(g)] += 1;
+            hb[usize::from(b)] += 1;
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        return [255, 255, 255];
+    }
+    [
+        median_from_hist(&hr, count),
+        median_from_hist(&hg, count),
+        median_from_hist(&hb, count),
+    ]
+}
+
+fn slice_content_metrics(
+    rgb: &RgbImage,
+    is_row: bool,
+    coord: u32,
+    span_a: u32,
+    span_b: u32,
+    ref_bg: [u8; 3],
+) -> (bool, bool, [u8; 3]) {
+    let (x0, y0, x1, y1) = if is_row {
+        (span_a, coord, span_b, coord)
+    } else {
+        (coord, span_a, coord, span_b)
+    };
+    let med = median_rgb_rect(rgb, x0, y0, x1, y1);
+    let span = span_b.saturating_sub(span_a).saturating_add(1).max(1);
+
+    let mut diff_from_slice = 0u32;
+    let mut diff_from_bg = 0u32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let px = rgb.get_pixel(x, y).0;
+            if rgb_max_diff(px, med) > 24 {
+                diff_from_slice += 1;
+            }
+            if rgb_max_diff(px, ref_bg) > 28 {
+                diff_from_bg += 1;
+            }
+        }
+    }
+
+    let noise_floor = ((span as f32) * 0.008).round().max(2.0) as u32;
+    let bg_floor = ((span as f32) * 0.03).round().max(4.0) as u32;
+    let med_shift = rgb_max_diff(med, ref_bg);
+
+    let has_content = diff_from_slice > noise_floor || diff_from_bg > bg_floor || med_shift > 45;
+    let strong_content =
+        diff_from_slice > (span / 20).max(4) || diff_from_bg > (span / 10).max(6) || med_shift > 55;
+
+    (has_content, strong_content, med)
+}
+
+fn rgb_luma(px: [u8; 3]) -> u16 {
+    ((u16::from(px[0]) * 77) + (u16::from(px[1]) * 150) + (u16::from(px[2]) * 29)) >> 8
+}
+
+fn scan_inward_edge(
+    rgb: &RgbImage,
+    is_row: bool,
+    start: u32,
+    limit: u32,
+    step: i32,
+    span_a: u32,
+    span_b: u32,
+) -> (u32, bool) {
+    if start.abs_diff(limit) <= 8 {
+        return (start, false);
+    }
+
+    let second = if step > 0 {
+        start.saturating_add(1).min(limit)
+    } else {
+        start.saturating_sub(1).max(limit)
+    };
+    let (sy0, sy1) = if is_row {
+        (start.min(second), start.max(second))
+    } else {
+        (span_a, span_b)
+    };
+    let (sx0, sx1) = if is_row {
+        (span_a, span_b)
+    } else {
+        (start.min(second), start.max(second))
+    };
+
+    let initial_bg = median_rgb_rect(rgb, sx0, sy0, sx1, sy1);
+    let mut ref_bg = initial_bg;
+    let mut coord = start;
+    let mut jumped_onto_brighter = false;
+
+    while coord.abs_diff(limit) > 8 {
+        let (has_content, strong_content, med) =
+            slice_content_metrics(rgb, is_row, coord, span_a, span_b, ref_bg);
+        if !has_content {
+            if rgb_max_diff(med, initial_bg) <= 35 {
+                ref_bg = med;
+            }
+            coord = (coord as i32 + step) as u32;
+        } else if !strong_content {
+            let next = (coord as i32 + step) as u32;
+            let (next_has, _, _) = slice_content_metrics(rgb, is_row, next, span_a, span_b, ref_bg);
+            if !next_has {
+                coord = next;
+                continue;
+            }
+            jumped_onto_brighter = rgb_luma(med) > rgb_luma(ref_bg) + 35;
+            break;
+        } else {
+            jumped_onto_brighter = rgb_luma(med) > rgb_luma(ref_bg) + 35;
+            break;
+        }
+    }
+
+    (coord, jumped_onto_brighter)
+}
+
+/// Detects empty scanner-bed borders (dark, gray, or shaded white lid) and uniform margins,
+/// returning an adaptive `CropRect` while tolerating isolated dust specks.
 pub fn detect_auto_crop(img: &DynamicImage) -> CropRect {
-    let small = img.resize(400, 400, FilterType::Triangle).to_luma8();
+    let small = if img.width() > 480 || img.height() > 480 {
+        img.resize(480, 480, FilterType::Triangle).to_rgb8()
+    } else {
+        img.to_rgb8()
+    };
     let (w, h) = small.dimensions();
     if w < 16 || h < 16 {
         return CropRect::default();
     }
 
-    // Trim dark outer scanner lid/bed border first, then trim uniform outer blank margins
-    // while leaving a small safety inset so text near edges is never clipped.
-    let is_border_row = |y: u32| -> bool {
-        let mut dark = 0u32;
-        let mut content = 0u32;
-        for x in 0..w {
-            let v = small.get_pixel(x, y).0[0];
-            if v < 45 {
-                dark += 1;
-            } else if v < 235 {
-                content += 1;
-            }
+    // Pass 1: ignore extreme 2% outer side strips while scanning initial top/bottom so thin lid
+    // seams along the left/right edges cannot block vertical trimming.
+    let inset_x = (w / 50).min(8);
+    let x0_p1 = inset_x.min(w.saturating_sub(2));
+    let x1_p1 = w.saturating_sub(1 + inset_x).max(x0_p1 + 1);
+
+    let (top_p1, _) = scan_inward_edge(&small, true, 0, h - 1, 1, x0_p1, x1_p1);
+    let (bot_p1, _) = scan_inward_edge(&small, true, h - 1, top_p1, -1, x0_p1, x1_p1);
+
+    let (left_p1, _) = scan_inward_edge(&small, false, 0, w - 1, 1, top_p1, bot_p1);
+    let (right_p1, _) = scan_inward_edge(&small, false, w - 1, left_p1, -1, top_p1, bot_p1);
+
+    // Pass 2: refine all four edges within the cropped horizontal and vertical spans.
+    let (top, top_dark_edge) = scan_inward_edge(&small, true, 0, h - 1, 1, left_p1, right_p1);
+    let (bottom, bot_dark_edge) = scan_inward_edge(&small, true, h - 1, top, -1, left_p1, right_p1);
+    let (left, left_dark_edge) = scan_inward_edge(&small, false, 0, w - 1, 1, top, bottom);
+    let (right, right_dark_edge) = scan_inward_edge(&small, false, w - 1, left, -1, top, bottom);
+
+    let kept_w = right.saturating_sub(left).saturating_add(1);
+    let kept_h = bottom.saturating_sub(top).saturating_add(1);
+    if kept_w < (w / 16).max(8) || kept_h < (h / 16).max(8) {
+        return CropRect::default();
+    }
+
+    let pad_x = ((w as f32) * 0.015).max(2.0);
+    let pad_y = ((h as f32) * 0.015).max(2.0);
+
+    let edge_inset = |raw_margin: u32, jumped_from_dark: bool, pad: f32, dim: u32| -> f32 {
+        if raw_margin == 0 {
+            return 0.0;
         }
-        dark > (w * 70) / 100 || content == 0
+        let adjusted = if jumped_from_dark {
+            raw_margin as f32 + 1.0
+        } else {
+            raw_margin as f32 - pad
+        };
+        (adjusted / dim as f32).max(0.0)
     };
 
-    let is_border_col = |x: u32, y_top: u32, y_bot: u32| -> bool {
-        let span = y_bot.saturating_sub(y_top).max(1);
-        let mut dark = 0u32;
-        let mut content = 0u32;
-        for y in y_top..=y_bot {
-            let v = small.get_pixel(x, y).0[0];
-            if v < 45 {
-                dark += 1;
-            } else if v < 235 {
-                content += 1;
-            }
-        }
-        dark > (span * 70) / 100 || content == 0
-    };
-
-    let mut top = 0u32;
-    while top + 8 < h && is_border_row(top) {
-        top += 1;
-    }
-
-    let mut bottom = h - 1;
-    while bottom > top + 8 && is_border_row(bottom) {
-        bottom -= 1;
-    }
-
-    let mut left = 0u32;
-    while left + 8 < w && is_border_col(left, top, bottom) {
-        left += 1;
-    }
-
-    let mut right = w - 1;
-    while right > left + 8 && is_border_col(right, top, bottom) {
-        right -= 1;
-    }
-
-    let pad_x = ((w as f32) * 0.015).max(1.0);
-    let pad_y = ((h as f32) * 0.015).max(1.0);
-
-    let left_frac = ((left as f32 - pad_x) / w as f32).max(0.0);
-    let top_frac = ((top as f32 - pad_y) / h as f32).max(0.0);
-    let right_frac = (((w - 1 - right) as f32 - pad_x) / w as f32).max(0.0);
-    let bottom_frac = (((h - 1 - bottom) as f32 - pad_y) / h as f32).max(0.0);
+    let left_frac = edge_inset(left, left_dark_edge, pad_x, w);
+    let top_frac = edge_inset(top, top_dark_edge, pad_y, h);
+    let right_frac = edge_inset(w - 1 - right, right_dark_edge, pad_x, w);
+    let bottom_frac = edge_inset(h - 1 - bottom, bot_dark_edge, pad_y, h);
 
     CropRect {
         left: left_frac,
@@ -854,6 +1331,96 @@ mod tests {
     }
 
     #[test]
+    fn detect_auto_crop_trims_shaded_white_flatbed_with_dust() {
+        let (w, h) = (400u32, 400u32);
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            // Gradual white lid shading from 248 at top-left to 220 at bottom-right
+            let shade = (248 - ((y * 28) / h)) as u8;
+            for x in 0..w {
+                img.put_pixel(x, y, Rgba([shade, shade, shade, 255]));
+            }
+        }
+        // Small document placed inside top-left 35% x 35%
+        for y in 12..140 {
+            for x in 12..140 {
+                img.put_pixel(x, y, Rgba([252, 252, 252, 255]));
+            }
+        }
+        for row in [35u32, 65, 95, 120] {
+            for x in 24..125 {
+                for dy in 0..6 {
+                    img.put_pixel(x, row + dy, Rgba([25, 25, 25, 255]));
+                }
+            }
+        }
+        // Scattered isolated dust specks on empty flatbed
+        for (dx, dy) in [(250, 260), (310, 190), (180, 340), (355, 315)] {
+            img.put_pixel(dx, dy, Rgba([70, 70, 70, 255]));
+        }
+
+        let crop = detect_auto_crop(&DynamicImage::ImageRgba8(img));
+        assert!(crop.left < 0.12 && crop.top < 0.12, "crop: {crop:?}");
+        assert!(crop.right > 0.55 && crop.bottom > 0.55, "crop: {crop:?}");
+    }
+
+    #[test]
+    fn detect_auto_crop_trims_mid_gray_scanner_bed() {
+        let (w, h) = (300u32, 300u32);
+        let mut img = RgbaImage::from_pixel(w, h, Rgba([95, 95, 95, 255]));
+        for y in 45..255 {
+            for x in 45..255 {
+                img.put_pixel(x, y, Rgba([250, 250, 250, 255]));
+            }
+        }
+        for x in 75..225 {
+            for y in 120..130 {
+                img.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        let crop = detect_auto_crop(&DynamicImage::ImageRgba8(img));
+        assert!(
+            crop.left > 0.11 && crop.right > 0.11 && crop.top > 0.11 && crop.bottom > 0.11,
+            "crop: {crop:?}"
+        );
+        assert!(
+            crop.left < 0.17 && crop.right < 0.17 && crop.top < 0.17 && crop.bottom < 0.17,
+            "crop: {crop:?}"
+        );
+    }
+
+    #[test]
+    fn detect_auto_crop_handles_side_seam_shadow_in_two_passes() {
+        let (w, h) = (400u32, 400u32);
+        let mut img = RgbaImage::from_pixel(w, h, Rgba([244, 244, 244, 255]));
+        // 8px dark lid seam along the right edge
+        for y in 0..h {
+            for x in (w - 8)..w {
+                img.put_pixel(x, y, Rgba([30, 30, 30, 255]));
+            }
+        }
+        // Content lines only in the top 40%
+        for row in [40u32, 80, 120, 150] {
+            for x in 40..320 {
+                for dy in 0..6 {
+                    img.put_pixel(x, row + dy, Rgba([25, 25, 25, 255]));
+                }
+            }
+        }
+        let crop = detect_auto_crop(&DynamicImage::ImageRgba8(img));
+        assert!(crop.bottom > 0.50, "expected bottom > 0.50, got {crop:?}");
+        assert!(crop.right > 0.02, "expected right > 0.02, got {crop:?}");
+    }
+
+    #[test]
+    fn detect_auto_crop_leaves_blank_page_uncropped() {
+        let blank =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(300, 300, Rgba([250, 250, 250, 255])));
+        let crop = detect_auto_crop(&blank);
+        assert!(crop.is_identity(), "expected identity crop, got {crop:?}");
+    }
+
+    #[test]
     fn blank_page_detector_distinguishes_blank_and_inked_pages() {
         let blank =
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(200, 200, Rgba([252, 252, 252, 255])));
@@ -910,5 +1477,78 @@ mod tests {
         assert_eq!(out.get_pixel(15, 15).0, [255, 255, 255]);
         // Destination spot contains the moved pixels
         assert_eq!(out.get_pixel(55, 65).0, [10, 20, 30]);
+    }
+
+    #[test]
+    fn despeckle_removes_single_pixel_dust_speck() {
+        let mut img = RgbaImage::from_pixel(40, 40, Rgba([250, 250, 250, 255]));
+        img.put_pixel(20, 20, Rgba([10, 10, 10, 255]));
+        let out = apply_despeckle(&DynamicImage::ImageRgba8(img)).to_rgb8();
+        assert_eq!(out.get_pixel(20, 20).0, [250, 250, 250]);
+    }
+
+    #[test]
+    fn bleed_through_lifts_faint_background_while_keeping_dark_ink() {
+        let mut img = RgbaImage::from_pixel(40, 40, Rgba([210, 210, 210, 255]));
+        img.put_pixel(10, 10, Rgba([25, 25, 25, 255]));
+        let out = apply_bleed_through(&DynamicImage::ImageRgba8(img), 0.9).to_rgb8();
+        assert!(out.get_pixel(30, 30).0[0] >= 245);
+        assert_eq!(out.get_pixel(10, 10).0, [25, 25, 25]);
+    }
+
+    #[test]
+    fn annotations_apply_redact_erase_and_highlight() {
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([248, 248, 248, 255]));
+        img.put_pixel(50, 50, Rgba([20, 20, 20, 255]));
+        let anns = vec![
+            PageAnnotation {
+                id: "a1".into(),
+                kind: AnnotationKind::RedactBlack,
+                x: 0.1,
+                y: 0.1,
+                w: 0.2,
+                h: 0.2,
+            },
+            PageAnnotation {
+                id: "a2".into(),
+                kind: AnnotationKind::ErasePaper,
+                x: 0.4,
+                y: 0.4,
+                w: 0.2,
+                h: 0.2,
+            },
+            PageAnnotation {
+                id: "a3".into(),
+                kind: AnnotationKind::HighlightYellow,
+                x: 0.7,
+                y: 0.7,
+                w: 0.2,
+                h: 0.2,
+            },
+        ];
+        let out = apply_annotations(&DynamicImage::ImageRgba8(img), &anns).to_rgb8();
+        assert_eq!(out.get_pixel(15, 15).0, [18, 18, 18]);
+        assert_eq!(out.get_pixel(50, 50).0, [248, 248, 248]);
+        let hi = out.get_pixel(75, 75).0;
+        assert!(hi[0] > 230 && hi[1] > 210 && hi[2] < 130);
+    }
+
+    #[test]
+    fn perspective_dewarp_rectifies_inset_quad_corners() {
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([255, 255, 255, 255]));
+        for y in 20..80 {
+            for x in 20..80 {
+                img.put_pixel(x, y, Rgba([30, 80, 180, 255]));
+            }
+        }
+        let quad = PerspectiveQuad {
+            tl: [0.2, 0.2],
+            tr: [0.8, 0.2],
+            br: [0.8, 0.8],
+            bl: [0.2, 0.8],
+        };
+        let out = apply_perspective_dewarp(&DynamicImage::ImageRgba8(img), &quad).to_rgb8();
+        assert_eq!(out.get_pixel(5, 5).0, [30, 80, 180]);
+        assert_eq!(out.get_pixel(94, 94).0, [30, 80, 180]);
     }
 }

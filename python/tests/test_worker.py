@@ -344,6 +344,26 @@ class EngineAndCliTests(unittest.TestCase):
         self.assertAlmostEqual(captured["det_box_thresh"], 0.30)
         self.assertAlmostEqual(captured["ocr_scale"], 4.0)
 
+    def test_markdown_tables_to_xlsx_export(self) -> None:
+        from docling_worker.xlsx_export import markdown_tables_to_xlsx
+
+        md = (
+            "# Report\n\n"
+            "| Zone | Temp |\n| --- | --- |\n| North | 22.4 |\n| South | 24.1 |\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_path = Path(tmp) / "tables.xlsx"
+            count = markdown_tables_to_xlsx(md, xlsx_path)
+            self.assertEqual(count, 1)
+            self.assertTrue(xlsx_path.is_file())
+            with zipfile.ZipFile(xlsx_path, "r") as zf:
+                names = zf.namelist()
+                self.assertIn("xl/workbook.xml", names)
+                self.assertIn("xl/worksheets/sheet1.xml", names)
+                sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                self.assertIn("North", sheet_xml)
+                self.assertIn("24.1", sheet_xml)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,9 @@ pub enum ScannerError {
 
     #[error("Operation cancelled by user")]
     Cancelled,
+
+    #[error("Update failed: {0}")]
+    UpdateFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, ScannerError>;

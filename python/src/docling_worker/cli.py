@@ -11,6 +11,7 @@ from .docx_export import markdown_to_docx
 from .engine import check_environment, run_docling_ocr
 from .pdf_render import render_pdf_to_images
 from .protocol import emit_event
+from .xlsx_export import markdown_tables_to_xlsx
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -77,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read Markdown from stdin and export a DOCX file to this path",
     )
     parser.add_argument(
+        "--markdown-to-xlsx",
+        type=Path,
+        default=None,
+        help="Read Markdown from stdin and export detected tables to an Excel .xlsx workbook",
+    )
+    parser.add_argument(
         "--render-pdf",
         type=Path,
         default=None,
@@ -111,6 +118,15 @@ def main(argv: list[str] | None = None) -> int:
         markdown_text = sys.stdin.read()
         try:
             markdown_to_docx(markdown_text, args.markdown_to_docx)
+        except Exception as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        return 0
+
+    if args.markdown_to_xlsx is not None:
+        markdown_text = sys.stdin.read()
+        try:
+            markdown_tables_to_xlsx(markdown_text, args.markdown_to_xlsx)
         except Exception as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 1

@@ -26,3 +26,5 @@ eframe = "0.31"
 rfd = "0.15"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+semver = "1"
+sha2 = "0.10"

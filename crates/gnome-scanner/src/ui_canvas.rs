@@ -1,7 +1,7 @@
-use crate::app::{CropHandle, ScannerApp};
+use crate::app::{AnnotationTool, CropHandle, ScannerApp};
 use crate::theme::accent_color;
 use eframe::egui;
-use scanner_core::CropRect;
+use scanner_core::{AnnotationKind, CropRect};
 use std::time::Duration;
 
 fn render_active_banners(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -163,6 +163,73 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
             {
                 app.crop_mode = !app.crop_mode;
                 app.active_crop_handle = None;
+                if app.crop_mode {
+                    app.dewarp_mode = false;
+                    app.annotation_tool = AnnotationTool::None;
+                }
+            }
+            if app.crop_mode && !app.is_adf_selected() && app.selected_device_idx.is_some() {
+                let reg_btn = egui::Button::new(
+                    egui::RichText::new(format!("Scan Region @ {} DPI", app.selected_dpi))
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(accent_color(app.dark_mode));
+                if ui
+                    .add_enabled(!app.is_busy(), reg_btn)
+                    .on_hover_text("Rescan only the cropped flatbed region at full DPI")
+                    .clicked()
+                {
+                    app.start_region_scan(ctx, page_idx);
+                }
+            }
+            if ui
+                .selectable_label(app.dewarp_mode, "Dewarp")
+                .on_hover_text("4-corner perspective correction for angled camera/page photos")
+                .clicked()
+            {
+                app.dewarp_mode = !app.dewarp_mode;
+                app.active_dewarp_corner = None;
+                if app.dewarp_mode {
+                    app.crop_mode = false;
+                    app.annotation_tool = AnnotationTool::None;
+                }
+            }
+
+            let ann_label = match app.annotation_tool {
+                AnnotationTool::None => "Annotate",
+                AnnotationTool::Redact => "Redact (Black)",
+                AnnotationTool::Erase => "Erase (Paper)",
+                AnnotationTool::Highlight => "Highlight",
+            };
+            let mut next_tool = app.annotation_tool;
+            egui::ComboBox::from_id_salt("canvas_annot_tool")
+                .width(120.0)
+                .selected_text(ann_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut next_tool, AnnotationTool::None, "Off (Pan/OCR)");
+                    ui.selectable_value(
+                        &mut next_tool,
+                        AnnotationTool::Redact,
+                        "Redact Box (Black)",
+                    );
+                    ui.selectable_value(
+                        &mut next_tool,
+                        AnnotationTool::Erase,
+                        "Erase Box (Paper)",
+                    );
+                    ui.selectable_value(
+                        &mut next_tool,
+                        AnnotationTool::Highlight,
+                        "Highlight (Yellow)",
+                    );
+                });
+            if next_tool != app.annotation_tool {
+                app.annotation_tool = next_tool;
+                app.drawing_annotation = None;
+                if next_tool != AnnotationTool::None {
+                    app.crop_mode = false;
+                    app.dewarp_mode = false;
+                }
             }
 
             if app.ocr_result.is_some() {
@@ -172,6 +239,16 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                     .then(|| {
                         app.show_ocr_overlay = !app.show_ocr_overlay;
                     });
+                if ui
+                    .selectable_label(app.show_search_bar, "Find")
+                    .on_hover_text("Search across OCR text (Ctrl+F)")
+                    .clicked()
+                {
+                    app.show_search_bar = !app.show_search_bar;
+                    if app.show_search_bar {
+                        app.show_ocr_overlay = true;
+                    }
+                }
             }
 
             if ui.button("Reset Page").clicked() {
@@ -203,9 +280,10 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
         });
         ui.separator();
 
+        render_ocr_search_bar(app, ui);
         render_selected_block_bar(app, ui, page_idx);
 
-        let tex_and_dims = if app.crop_mode {
+        let tex_and_dims = if app.crop_mode || app.dewarp_mode {
             app.ensure_uncropped_texture(ctx, page_idx)
         } else {
             app.ensure_preview_texture(ctx, page_idx)
@@ -250,6 +328,10 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
 
                 if app.crop_mode {
                     handle_interactive_crop(app, ui, page_idx, img_rect);
+                } else if app.dewarp_mode {
+                    handle_interactive_dewarp(app, ui, page_idx, img_rect);
+                } else if app.annotation_tool != AnnotationTool::None {
+                    handle_interactive_annotation(app, ui, page_idx, img_rect);
                 } else {
                     let is_pannable = display_size.x > avail.x || display_size.y > avail.y;
                     if is_pannable {
@@ -564,6 +646,232 @@ fn render_selected_block_bar(app: &mut ScannerApp, ui: &mut egui::Ui, page_idx: 
     }
 }
 
+fn render_ocr_search_bar(app: &mut ScannerApp, ui: &mut egui::Ui) {
+    if !app.show_search_bar || app.ocr_result.is_none() {
+        return;
+    }
+    let mut jump: Option<isize> = None;
+    let mut close_req = false;
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Find:");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut app.search_query)
+                    .hint_text("Search OCR text across all pages...")
+                    .desired_width(220.0),
+            );
+            if resp.changed() {
+                app.refresh_search_matches();
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                jump = Some(1);
+                resp.request_focus();
+            }
+            if ui.small_button("Prev").clicked() {
+                jump = Some(-1);
+            }
+            if ui.small_button("Next").clicked() {
+                jump = Some(1);
+            }
+            let total = app.search_matches.len();
+            if app.search_query.trim().is_empty() {
+                ui.small("Type to search");
+            } else if total == 0 {
+                ui.colored_label(egui::Color32::from_rgb(246, 97, 81), "0 matches");
+            } else {
+                ui.small(format!("Match {} of {total}", app.search_match_idx + 1));
+            }
+            if ui.small_button("Close").clicked() {
+                close_req = true;
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    if let Some(d) = jump {
+        app.jump_to_search_match(d);
+    }
+    if close_req {
+        app.show_search_bar = false;
+    }
+}
+
+fn handle_interactive_dewarp(
+    app: &mut ScannerApp,
+    ui: &mut egui::Ui,
+    page_idx: usize,
+    img_rect: egui::Rect,
+) {
+    let Some(mut quad) = app
+        .session
+        .pages()
+        .get(page_idx)
+        .map(|p| p.transforms.perspective.clamped())
+    else {
+        return;
+    };
+
+    let w = img_rect.width().max(1.0);
+    let h = img_rect.height().max(1.0);
+    let to_screen =
+        |pt: [f32; 2]| egui::pos2(img_rect.left() + pt[0] * w, img_rect.top() + pt[1] * h);
+
+    let pts = [
+        to_screen(quad.tl),
+        to_screen(quad.tr),
+        to_screen(quad.br),
+        to_screen(quad.bl),
+    ];
+    let accent = egui::Color32::from_rgb(46, 194, 126);
+    let painter = ui.painter();
+    for i in 0..4 {
+        painter.line_segment(
+            [pts[i], pts[(i + 1) % 4]],
+            egui::Stroke::new(2.0_f32, accent),
+        );
+    }
+    for &p in &pts {
+        painter.circle(
+            p,
+            7.0,
+            egui::Color32::WHITE,
+            egui::Stroke::new(2.0_f32, accent),
+        );
+    }
+
+    let interact_rect = img_rect.expand(14.0);
+    let drag_resp = ui.interact(
+        interact_rect,
+        ui.make_persistent_id("dewarp_canvas_interact"),
+        egui::Sense::drag(),
+    );
+
+    if drag_resp.drag_started() {
+        if let Some(pointer) = drag_resp.interact_pointer_pos() {
+            let mut best = None;
+            let mut best_dist = 22.0f32;
+            for (idx, &p) in pts.iter().enumerate() {
+                let d = p.distance(pointer);
+                if d < best_dist {
+                    best_dist = d;
+                    best = Some(idx);
+                }
+            }
+            if best.is_some() {
+                app.session.record_undo_point();
+                app.active_dewarp_corner = best;
+            }
+        }
+    }
+
+    if drag_resp.dragged() {
+        if let Some(corner_idx) = app.active_dewarp_corner {
+            let delta = drag_resp.drag_delta();
+            let dx = delta.x / w;
+            let dy = delta.y / h;
+            let target = match corner_idx {
+                0 => &mut quad.tl,
+                1 => &mut quad.tr,
+                2 => &mut quad.br,
+                _ => &mut quad.bl,
+            };
+            target[0] = (target[0] + dx).clamp(0.0, 1.0);
+            target[1] = (target[1] + dy).clamp(0.0, 1.0);
+            if let Some(page) = app.session.pages_mut().get_mut(page_idx) {
+                page.transforms.perspective = quad.clamped();
+            }
+        }
+    }
+
+    if drag_resp.drag_stopped() && app.active_dewarp_corner.is_some() {
+        app.active_dewarp_corner = None;
+        let _ = app.session.save_manifest();
+        app.invalidate_ocr();
+        app.status_message =
+            "Updated perspective quad (click 'Dewarp' again to preview)".to_string();
+    }
+}
+
+fn handle_interactive_annotation(
+    app: &mut ScannerApp,
+    ui: &mut egui::Ui,
+    page_idx: usize,
+    img_rect: egui::Rect,
+) {
+    let Some(kind) = app.annotation_tool.kind() else {
+        return;
+    };
+    let w = img_rect.width().max(1.0);
+    let h = img_rect.height().max(1.0);
+    let to_norm = |pos: egui::Pos2| -> [f32; 2] {
+        [
+            ((pos.x - img_rect.left()) / w).clamp(0.0, 1.0),
+            ((pos.y - img_rect.top()) / h).clamp(0.0, 1.0),
+        ]
+    };
+
+    let resp = ui.interact(
+        img_rect,
+        ui.make_persistent_id("annot_canvas_interact"),
+        egui::Sense::drag(),
+    );
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+
+    if resp.drag_started() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let n = to_norm(pos);
+            app.drawing_annotation = Some((n, n));
+        }
+    }
+    if resp.dragged() {
+        if let (Some(pos), Some((_, ref mut cur))) =
+            (resp.interact_pointer_pos(), app.drawing_annotation.as_mut())
+        {
+            *cur = to_norm(pos);
+        }
+    }
+    if resp.drag_stopped() {
+        if let Some((a, b)) = app.drawing_annotation.take() {
+            let x = a[0].min(b[0]);
+            let y = a[1].min(b[1]);
+            let rw = (a[0] - b[0]).abs();
+            let rh = (a[1] - b[1]).abs();
+            app.add_page_annotation(page_idx, kind, x, y, rw, rh);
+        }
+    }
+
+    if let Some((a, b)) = app.drawing_annotation {
+        let r = egui::Rect::from_two_pos(
+            egui::pos2(img_rect.left() + a[0] * w, img_rect.top() + a[1] * h),
+            egui::pos2(img_rect.left() + b[0] * w, img_rect.top() + b[1] * h),
+        );
+        let (fill, stroke) = match kind {
+            AnnotationKind::RedactBlack => (
+                egui::Color32::from_rgba_unmultiplied(18, 18, 18, 180),
+                egui::Color32::BLACK,
+            ),
+            AnnotationKind::ErasePaper => (
+                egui::Color32::from_rgba_unmultiplied(245, 245, 245, 190),
+                egui::Color32::from_rgb(120, 120, 120),
+            ),
+            AnnotationKind::HighlightYellow => (
+                egui::Color32::from_rgba_unmultiplied(255, 238, 88, 110),
+                egui::Color32::from_rgb(245, 194, 17),
+            ),
+        };
+        ui.painter().rect(
+            r,
+            1.0,
+            fill,
+            egui::Stroke::new(1.5_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 fn render_ocr_overlay(
     app: &mut ScannerApp,
     ui: &mut egui::Ui,
@@ -590,6 +898,10 @@ fn render_ocr_overlay(
         let rect = egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, bh));
 
         let is_selected = app.selected_ocr_block == Some(i);
+        let needle = app.search_query.trim().to_ascii_lowercase();
+        let is_search_hit = app.show_search_bar
+            && !needle.is_empty()
+            && block.text.to_ascii_lowercase().contains(&needle);
         let resp = ui.interact(
             rect,
             ui.make_persistent_id(("ocr_box", page_idx, i)),
@@ -624,6 +936,8 @@ fn render_ocr_overlay(
 
         let stroke_color = if is_selected {
             egui::Color32::from_rgb(46, 194, 126)
+        } else if is_search_hit {
+            egui::Color32::from_rgb(245, 194, 17)
         } else if resp.hovered() {
             egui::Color32::from_rgb(98, 160, 234)
         } else {
@@ -631,6 +945,8 @@ fn render_ocr_overlay(
         };
         let fill = if is_selected {
             egui::Color32::from_rgba_unmultiplied(46, 194, 126, 48)
+        } else if is_search_hit {
+            egui::Color32::from_rgba_unmultiplied(246, 211, 45, 65)
         } else if resp.hovered() {
             egui::Color32::from_rgba_unmultiplied(53, 132, 228, 52)
         } else {

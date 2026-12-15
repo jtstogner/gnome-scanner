@@ -649,6 +649,273 @@ pub fn export_json(ocr: &OcrResult, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn parse_markdown_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    if cells.len() >= 2 {
+        Some(cells)
+    } else {
+        None
+    }
+}
+
+fn is_markdown_separator_row(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let clean = c.trim().trim_matches(':');
+            !clean.is_empty() && clean.chars().all(|ch| ch == '-')
+        })
+}
+
+/// Extracts Markdown tables (`| col1 | col2 |`) from OCR markdown output.
+pub fn extract_markdown_tables(markdown: &str) -> Vec<Vec<Vec<String>>> {
+    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        if let Some(header) = parse_markdown_table_row(lines[idx]) {
+            if idx + 1 < lines.len() {
+                if let Some(sep) = parse_markdown_table_row(lines[idx + 1]) {
+                    if is_markdown_separator_row(&sep) {
+                        let mut rows = vec![header];
+                        idx += 2;
+                        while idx < lines.len() {
+                            if let Some(row) = parse_markdown_table_row(lines[idx]) {
+                                rows.push(row);
+                                idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        tables.push(rows);
+                        continue;
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    tables
+}
+
+fn csv_escape_cell(cell: &str) -> String {
+    if cell.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+/// Exports detected Markdown tables from OCR output into an RFC-4180 CSV file.
+/// Returns the number of tables written.
+pub fn export_tables_csv(ocr: &OcrResult, path: &Path) -> Result<usize> {
+    let tables = extract_markdown_tables(&ocr.markdown);
+    if tables.is_empty() {
+        return Err(ScannerError::InvalidDocument(
+            "No Markdown tables were detected in the OCR output.".to_string(),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut out = String::new();
+    for (ti, table) in tables.iter().enumerate() {
+        if ti > 0 {
+            out.push('\n');
+        }
+        if tables.len() > 1 {
+            out.push_str(&format!("# Table {}\n", ti + 1));
+        }
+        for row in table {
+            let line: Vec<String> = row.iter().map(|c| csv_escape_cell(c)).collect();
+            out.push_str(&line.join(","));
+            out.push('\n');
+        }
+    }
+    std::fs::write(path, out)?;
+    Ok(tables.len())
+}
+
+/// Exports detected Markdown tables from OCR output into an Excel `.xlsx` workbook
+/// via the Python worker (`--markdown-to-xlsx`). Returns the number of tables written.
+pub fn export_tables_xlsx(ocr: &OcrResult, path: &Path) -> Result<usize> {
+    let tables = extract_markdown_tables(&ocr.markdown);
+    if tables.is_empty() {
+        return Err(ScannerError::InvalidDocument(
+            "No Markdown tables were detected in the OCR output.".to_string(),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let cmd = resolve_worker_command()?;
+    let mut proc = build_std_command(&cmd);
+    proc.arg("--markdown-to-xlsx")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = proc.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(ocr.markdown.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(ScannerError::OcrFailed(if stderr.is_empty() {
+            format!("XLSX export failed with status {}", output.status)
+        } else {
+            stderr
+        }));
+    }
+    Ok(tables.len())
+}
+
+/// Smart metadata inferred heuristically from OCR text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartMetadata {
+    pub suggested_title: String,
+    pub detected_date: Option<String>,
+    pub suggested_filename: String,
+    pub tags: Vec<String>,
+}
+
+fn find_iso_date(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if i + 10 <= bytes.len() {
+            let s = &text[i..i + 10];
+            let b = s.as_bytes();
+            if b[0..4].iter().all(u8::is_ascii_digit)
+                && (b[4] == b'-' || b[4] == b'/')
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[7] == b[4]
+                && b[8..10].iter().all(u8::is_ascii_digit)
+            {
+                let month: u32 = s[5..7].parse().unwrap_or(0);
+                let day: u32 = s[8..10].parse().unwrap_or(0);
+                if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                    return Some(format!("{}-{month:02}-{day:02}", &s[0..4]));
+                }
+            }
+            if b[0..2].iter().all(u8::is_ascii_digit)
+                && (b[2] == b'/' || b[2] == b'-')
+                && b[3..5].iter().all(u8::is_ascii_digit)
+                && b[5] == b[2]
+                && b[6..10].iter().all(u8::is_ascii_digit)
+            {
+                let month: u32 = s[0..2].parse().unwrap_or(0);
+                let day: u32 = s[3..5].parse().unwrap_or(0);
+                let year: u32 = s[6..10].parse().unwrap_or(0);
+                if (1900..=2100).contains(&year)
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                {
+                    return Some(format!("{year:04}-{month:02}-{day:02}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a clean document title, detected date, and document-type tags from OCR text.
+pub fn infer_smart_metadata_from_ocr(ocr: &OcrResult) -> SmartMetadata {
+    let source_lines = if ocr.plain_text.trim().is_empty() {
+        ocr.markdown.as_str()
+    } else {
+        ocr.plain_text.as_str()
+    };
+
+    let suggested_title = source_lines
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with("<!--")
+                && !l.starts_with("---")
+                && !l.chars().all(|c| c == '-' || c == '|' || c == ' ')
+        })
+        .unwrap_or("Scanned Document")
+        .chars()
+        .take(64)
+        .collect::<String>();
+
+    let combined = format!("{}\n{}", ocr.plain_text, ocr.markdown);
+    let lower = combined.to_ascii_lowercase();
+    let detected_date = find_iso_date(&combined);
+
+    let mut tags = Vec::new();
+    for (kw, tag) in [
+        ("invoice", "invoice"),
+        ("receipt", "receipt"),
+        ("contract", "contract"),
+        ("agreement", "contract"),
+        ("statement", "statement"),
+        ("medical", "medical"),
+        ("patient", "medical"),
+        ("tax", "tax"),
+        ("w-2", "tax"),
+        ("1099", "tax"),
+        ("report", "report"),
+        ("letter", "letter"),
+        ("form", "form"),
+    ] {
+        if lower.contains(kw) && !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_string());
+        }
+    }
+
+    let slug: String = suggested_title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(48)
+        .collect();
+    let stem = if slug.is_empty() {
+        "scan".to_string()
+    } else {
+        slug
+    };
+    let suggested_filename = if let Some(ref d) = detected_date {
+        format!("{d}_{stem}.pdf")
+    } else {
+        crate::config::suggest_export_filename(Some(&suggested_title), "pdf")
+    };
+
+    SmartMetadata {
+        suggested_title,
+        detected_date,
+        suggested_filename,
+        tags,
+    }
+}
+
 /// Finds `gnome-scanner-setup-ocr` in PATH or common repo/installed locations.
 pub fn resolve_setup_ocr_script() -> Option<PathBuf> {
     if let Some(bin) = find_in_path("gnome-scanner-setup-ocr") {
@@ -793,5 +1060,38 @@ mod tests {
         ocr.rebuild_exports_from_blocks();
         assert!(!ocr.markdown.contains("Footer"));
         assert!(!ocr.plain_text.contains("Footer"));
+    }
+
+    #[test]
+    fn extracts_markdown_tables_to_csv_and_infers_smart_metadata() {
+        let ocr = OcrResult {
+            markdown: "# ACME Corp Invoice #402\n\nDate: 2026-11-08\n\n| Item | Qty | Total |\n| --- | --- | --- |\n| Bolt \"M6\" | 10 | $5.00 |\n| Washer, Zinc | 20 | $4.00 |\n".into(),
+            plain_text: "ACME Corp Invoice #402\nDate: 2026-11-08\nTotal: $9.00".into(),
+            html: String::new(),
+            docling_json: serde_json::json!({}),
+            pages: Vec::new(),
+        };
+
+        let tables = extract_markdown_tables(&ocr.markdown);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].len(), 3);
+        assert_eq!(tables[0][1][0], "Bolt \"M6\"");
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("tables.csv");
+        let count = export_tables_csv(&ocr, &csv_path).unwrap();
+        assert_eq!(count, 1);
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("\"Bolt \"\"M6\"\"\""));
+        assert!(csv.contains("\"Washer, Zinc\""));
+
+        let meta = infer_smart_metadata_from_ocr(&ocr);
+        assert_eq!(meta.suggested_title, "ACME Corp Invoice #402");
+        assert_eq!(meta.detected_date.as_deref(), Some("2026-11-08"));
+        assert!(meta.tags.contains(&"invoice".to_string()));
+        assert_eq!(
+            meta.suggested_filename,
+            "2026-11-08_acme-corp-invoice-402.pdf"
+        );
     }
 }

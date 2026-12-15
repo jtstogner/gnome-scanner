@@ -359,6 +359,37 @@ impl DocumentSession {
         Ok(removed)
     }
 
+    /// Groups contiguous non-blank page indices into batches, splitting on blank separator pages.
+    pub fn split_batches_by_blank_pages(&self, max_ink_ratio: f32) -> Result<Vec<Vec<usize>>> {
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+
+        for idx in 0..self.pages.len() {
+            let rendered = self.render_page(idx)?;
+            if is_blank_page(&rendered, max_ink_ratio) {
+                if !current.is_empty() {
+                    batches.push(std::mem::take(&mut current));
+                }
+            } else {
+                current.push(idx);
+            }
+        }
+        if !current.is_empty() {
+            batches.push(current);
+        }
+        Ok(batches)
+    }
+
+    /// Groups page indices into fixed-size batches of `pages_per_doc` pages each.
+    pub fn split_batches_by_fixed_count(&self, pages_per_doc: usize) -> Vec<Vec<usize>> {
+        let chunk = pages_per_doc.max(1);
+        (0..self.pages.len())
+            .collect::<Vec<_>>()
+            .chunks(chunk)
+            .map(|c| c.to_vec())
+            .collect()
+    }
+
     /// Interleaves front pages (`0..front_count`) with back pages (`front_count..len`).
     /// When `reverse_backs` is `true`, back pages are paired in reverse order (standard single-sided ADF flip).
     pub fn interleave_duplex(&mut self, front_count: usize, reverse_backs: bool) -> bool {
@@ -557,5 +588,25 @@ mod tests {
         let recovered_labels: Vec<&str> =
             reopened.pages().iter().map(|p| p.label.as_str()).collect();
         assert_eq!(recovered_labels, vec!["f1", "b1", "f2"]);
+    }
+
+    #[test]
+    fn splits_batches_by_blank_separators_and_fixed_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = DocumentSession::new().unwrap();
+        for i in 0..5 {
+            let p = temp.path().join(format!("p{i}.png"));
+            if i == 2 {
+                create_png(&p, 100, 100);
+            } else {
+                create_inked_png(&p, 100, 100);
+            }
+            session.import_files(&[p], 300).unwrap();
+        }
+        let by_blanks = session.split_batches_by_blank_pages(0.004).unwrap();
+        assert_eq!(by_blanks, vec![vec![0, 1], vec![3, 4]]);
+
+        let by_count = session.split_batches_by_fixed_count(2);
+        assert_eq!(by_count, vec![vec![0, 1], vec![2, 3], vec![4]]);
     }
 }
