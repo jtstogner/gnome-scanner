@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           gnome-scanner
-Version:        %{?_version}%{!?_version:0.1.0}
+Version:        %{?_version}%{!?_version:0.1.1}
 Release:        1%{?dist}
 Summary:        Linux document scanner with PDF, image, and Docling OCR export
 
@@ -50,6 +50,9 @@ install -m 0644 share/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeSc
 %{_datadir}/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeScanner.png
 
 %changelog
+* Tue Dec 15 2026 gnome-scanner contributors <maintainers@gnome-scanner.local> - 0.1.1-1
+- Filter leaked SANE stdout binary noise from scanner device list
+
 * Tue Dec 15 2026 gnome-scanner contributors <maintainers@gnome-scanner.local> - 0.1.0-1
 - Beta release with GitHub Releases updater, preview/region scanning, presets editor, dewarp, redaction/highlight annotations, despeckle/bleed-through cleanup, OCR search, CSV/XLSX table export, PDF AES-256 encryption, print/email, and watch folder/Paperless-ngx integrations
 
