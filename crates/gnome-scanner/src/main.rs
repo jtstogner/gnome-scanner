@@ -8,11 +8,11 @@ mod ui_sidebar;
 use app::ScannerApp;
 use clap::{Parser, Subcommand, ValueEnum};
 use scanner_core::{
-    check_for_updates, check_worker, download_and_apply_update, export_docx_from_markdown,
-    export_html, export_json, export_markdown, export_pdf, export_plain_text,
-    export_searchable_pdf, export_tables_csv, export_tables_xlsx, infer_smart_metadata_from_ocr,
-    list_devices, run_ocr, scan_adf_batch, scan_single, OcrEngine, OcrRequestOptions,
-    PdfExportOptions, PdfPageSize, RenderedPage, ScanJobConfig,
+    check_for_updates, check_worker, download_and_apply_update_with_installer,
+    export_docx_from_markdown, export_html, export_json, export_markdown, export_pdf,
+    export_plain_text, export_searchable_pdf, export_tables_csv, export_tables_xlsx,
+    infer_smart_metadata_from_ocr, list_devices, run_ocr, scan_adf_batch, scan_single, OcrEngine,
+    OcrRequestOptions, PdfExportOptions, PdfPageSize, RenderedPage, ScanJobConfig,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -219,6 +219,9 @@ enum Commands {
         /// Download/install even when already on the latest version
         #[arg(long)]
         force: bool,
+        /// Package manager for .deb/.rpm/.flatpak updates (auto, apt-get, apt, dpkg, dnf, zypper, rpm, flatpak, software-center, download-only)
+        #[arg(long)]
+        installer: Option<String>,
     },
 }
 
@@ -566,7 +569,11 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Commands::Update { check, force } => {
+        Commands::Update {
+            check,
+            force,
+            installer,
+        } => {
             let result = check_for_updates(env!("CARGO_PKG_VERSION"))?;
             println!("Current version : v{}", result.current_version);
             println!("Latest release  : v{}", result.latest.version);
@@ -587,7 +594,10 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Already up to date (v{})", result.current_version);
                 return Ok(());
             }
-            let outcome = download_and_apply_update(&result, |msg| eprintln!("{msg}"))?;
+            let outcome =
+                download_and_apply_update_with_installer(&result, installer.as_deref(), |msg| {
+                    eprintln!("{msg}")
+                })?;
             println!("{}", outcome.message);
         }
     }

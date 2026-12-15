@@ -103,6 +103,7 @@ pub struct AppSettings {
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
+    pub update_package_manager: Option<String>,
     pub watch_folder: Option<PathBuf>,
     pub paperless_url: Option<String>,
     pub paperless_token: Option<String>,
@@ -126,6 +127,7 @@ impl Default for AppSettings {
             ocr_scale: None,
             auto_check_updates: default_auto_check_updates(),
             skipped_update_version: None,
+            update_package_manager: None,
             watch_folder: None,
             paperless_url: None,
             paperless_token: None,
@@ -261,6 +263,7 @@ mod tests {
             ocr_scale: Some(3.5),
             auto_check_updates: false,
             skipped_update_version: Some("0.0.4".to_string()),
+            update_package_manager: Some("apt-get".to_string()),
             watch_folder: Some(PathBuf::from("/tmp/consume")),
             paperless_url: Some("https://paperless.local".to_string()),
             paperless_token: Some("tok-123".to_string()),

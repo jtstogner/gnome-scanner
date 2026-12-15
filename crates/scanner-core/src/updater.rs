@@ -37,6 +37,15 @@ impl InstallMethod {
     }
 }
 
+/// Resolved command plan for automatically installing a downloaded `.deb`, `.rpm`, or `.flatpak` update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInstallPlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub manager_label: String,
+    pub uses_privilege_prompt: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
@@ -127,6 +136,32 @@ pub fn detect_install_method() -> InstallMethod {
         if let Some(parent) = exe.parent() {
             if is_dir_writable(parent) {
                 return InstallMethod::StandaloneBinary;
+            }
+        }
+        if let Some(dpkg) = find_in_path("dpkg") {
+            if Command::new(dpkg)
+                .args(["-S"])
+                .arg(&exe)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return InstallMethod::DebianPackage;
+            }
+        }
+        if let Some(rpm) = find_in_path("rpm") {
+            if Command::new(rpm)
+                .args(["-qf"])
+                .arg(&exe)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return InstallMethod::RpmPackage;
             }
         }
     }
@@ -550,10 +585,295 @@ fn preferred_download_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// Returns selectable installer choices `(id, label)` for package-based installation methods.
+pub fn available_package_managers(method: InstallMethod) -> Vec<(&'static str, &'static str)> {
+    match method {
+        InstallMethod::DebianPackage => vec![
+            ("auto", "Auto (Recommended)"),
+            ("apt-get", "APT (apt-get)"),
+            ("apt", "APT (apt)"),
+            ("dpkg", "dpkg"),
+            ("software-center", "Software Center (xdg-open)"),
+            ("download-only", "Download Only"),
+        ],
+        InstallMethod::RpmPackage => vec![
+            ("auto", "Auto (Recommended)"),
+            ("dnf", "DNF"),
+            ("zypper", "Zypper"),
+            ("yum", "YUM"),
+            ("rpm", "RPM"),
+            ("software-center", "Software Center (xdg-open)"),
+            ("download-only", "Download Only"),
+        ],
+        InstallMethod::Flatpak => vec![
+            ("auto", "Auto (Flatpak)"),
+            ("flatpak", "Flatpak (user)"),
+            ("flatpak-system", "Flatpak (system)"),
+            ("software-center", "Software Center (xdg-open)"),
+            ("download-only", "Download Only"),
+        ],
+        InstallMethod::AppImage | InstallMethod::StandaloneBinary => Vec::new(),
+    }
+}
+
+fn is_graphical_session() -> bool {
+    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+fn elevate_command(
+    cmd: &str,
+    cmd_args: Vec<String>,
+    manager_label: &str,
+    has_tool: &impl Fn(&str) -> bool,
+    has_graphical_session: bool,
+) -> Option<PackageInstallPlan> {
+    let elevator = if has_graphical_session && has_tool("pkexec") {
+        "pkexec"
+    } else if !has_graphical_session && has_tool("sudo") {
+        "sudo"
+    } else if has_tool("pkexec") {
+        "pkexec"
+    } else if has_tool("sudo") {
+        "sudo"
+    } else {
+        return None;
+    };
+
+    let mut args = Vec::with_capacity(1 + cmd_args.len());
+    args.push(cmd.to_string());
+    args.extend(cmd_args);
+
+    Some(PackageInstallPlan {
+        program: elevator.to_string(),
+        args,
+        manager_label: format!("{manager_label} ({elevator})"),
+        uses_privilege_prompt: true,
+    })
+}
+
+/// Plans how to install a downloaded `.deb`, `.rpm`, or `.flatpak` package with password prompting when needed.
+pub fn build_package_install_plan(
+    method: InstallMethod,
+    package_path: &Path,
+    preferred_manager: Option<&str>,
+    has_tool: impl Fn(&str) -> bool,
+    has_graphical_session: bool,
+) -> Option<PackageInstallPlan> {
+    if method.supports_in_place_update() {
+        return None;
+    }
+
+    let pref = preferred_manager
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "auto");
+
+    if pref.as_deref() == Some("download-only") {
+        return None;
+    }
+
+    let pkg = package_path.to_string_lossy().into_owned();
+
+    if pref.as_deref() == Some("software-center") {
+        return has_tool("xdg-open").then(|| PackageInstallPlan {
+            program: "xdg-open".to_string(),
+            args: vec![pkg],
+            manager_label: "Software Center".to_string(),
+            uses_privilege_prompt: false,
+        });
+    }
+
+    match method {
+        InstallMethod::DebianPackage => {
+            let candidates: &[&str] = match pref.as_deref() {
+                Some("apt-get") => &["apt-get"],
+                Some("apt") => &["apt"],
+                Some("dpkg") => &["dpkg"],
+                Some(_) => &[],
+                None => &["apt-get", "apt", "dpkg"],
+            };
+            for &mgr in candidates {
+                if !has_tool(mgr) {
+                    continue;
+                }
+                let (args, label) = match mgr {
+                    "apt-get" => (
+                        vec![
+                            "-o".to_string(),
+                            "Dpkg::Options::=--force-confdef".to_string(),
+                            "-o".to_string(),
+                            "Dpkg::Options::=--force-confold".to_string(),
+                            "install".to_string(),
+                            "-y".to_string(),
+                            pkg.clone(),
+                        ],
+                        "apt-get",
+                    ),
+                    "apt" => (
+                        vec!["install".to_string(), "-y".to_string(), pkg.clone()],
+                        "apt",
+                    ),
+                    "dpkg" => (vec!["-i".to_string(), pkg.clone()], "dpkg"),
+                    _ => continue,
+                };
+                if let Some(plan) =
+                    elevate_command(mgr, args, label, &has_tool, has_graphical_session)
+                {
+                    return Some(plan);
+                }
+            }
+            if pref.is_none() && has_graphical_session && has_tool("xdg-open") {
+                return Some(PackageInstallPlan {
+                    program: "xdg-open".to_string(),
+                    args: vec![pkg],
+                    manager_label: "Software Center".to_string(),
+                    uses_privilege_prompt: false,
+                });
+            }
+            None
+        }
+        InstallMethod::RpmPackage => {
+            let candidates: &[&str] = match pref.as_deref() {
+                Some("dnf") => &["dnf"],
+                Some("zypper") => &["zypper"],
+                Some("yum") => &["yum"],
+                Some("rpm") => &["rpm"],
+                Some(_) => &[],
+                None => &["dnf", "zypper", "yum", "rpm"],
+            };
+            for &mgr in candidates {
+                if !has_tool(mgr) {
+                    continue;
+                }
+                let (args, label) = match mgr {
+                    "dnf" => (
+                        vec!["install".to_string(), "-y".to_string(), pkg.clone()],
+                        "dnf",
+                    ),
+                    "zypper" => (
+                        vec![
+                            "--non-interactive".to_string(),
+                            "install".to_string(),
+                            "--allow-unsigned-rpm".to_string(),
+                            pkg.clone(),
+                        ],
+                        "zypper",
+                    ),
+                    "yum" => (
+                        vec!["install".to_string(), "-y".to_string(), pkg.clone()],
+                        "yum",
+                    ),
+                    "rpm" => (vec!["-Uvh".to_string(), pkg.clone()], "rpm"),
+                    _ => continue,
+                };
+                if let Some(plan) =
+                    elevate_command(mgr, args, label, &has_tool, has_graphical_session)
+                {
+                    return Some(plan);
+                }
+            }
+            if pref.is_none() && has_graphical_session && has_tool("xdg-open") {
+                return Some(PackageInstallPlan {
+                    program: "xdg-open".to_string(),
+                    args: vec![pkg],
+                    manager_label: "Software Center".to_string(),
+                    uses_privilege_prompt: false,
+                });
+            }
+            None
+        }
+        InstallMethod::Flatpak => match pref.as_deref() {
+            Some("flatpak-system") => {
+                if !has_tool("flatpak") {
+                    return None;
+                }
+                elevate_command(
+                    "flatpak",
+                    vec![
+                        "install".to_string(),
+                        "--system".to_string(),
+                        "-y".to_string(),
+                        "--or-update".to_string(),
+                        pkg,
+                    ],
+                    "flatpak --system",
+                    &has_tool,
+                    has_graphical_session,
+                )
+            }
+            Some("flatpak") | None => {
+                if has_tool("flatpak") {
+                    Some(PackageInstallPlan {
+                        program: "flatpak".to_string(),
+                        args: vec![
+                            "install".to_string(),
+                            "--user".to_string(),
+                            "-y".to_string(),
+                            "--or-update".to_string(),
+                            pkg,
+                        ],
+                        manager_label: "flatpak (user)".to_string(),
+                        uses_privilege_prompt: false,
+                    })
+                } else if has_tool("flatpak-spawn") {
+                    Some(PackageInstallPlan {
+                        program: "flatpak-spawn".to_string(),
+                        args: vec![
+                            "--host".to_string(),
+                            "flatpak".to_string(),
+                            "install".to_string(),
+                            "--user".to_string(),
+                            "-y".to_string(),
+                            "--or-update".to_string(),
+                            pkg,
+                        ],
+                        manager_label: "flatpak (host)".to_string(),
+                        uses_privilege_prompt: false,
+                    })
+                } else if pref.is_none() && has_graphical_session && has_tool("xdg-open") {
+                    Some(PackageInstallPlan {
+                        program: "xdg-open".to_string(),
+                        args: vec![pkg],
+                        manager_label: "Software Center".to_string(),
+                        uses_privilege_prompt: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(_) => None,
+        },
+        InstallMethod::AppImage | InstallMethod::StandaloneBinary => None,
+    }
+}
+
+/// Returns `true` when updates for `method` can be installed automatically (in-place or via package manager).
+pub fn has_auto_installer(method: InstallMethod, preferred_manager: Option<&str>) -> bool {
+    method.supports_in_place_update()
+        || build_package_install_plan(
+            method,
+            Path::new("/tmp/package"),
+            preferred_manager,
+            |t| find_in_path(t).is_some(),
+            is_graphical_session(),
+        )
+        .is_some()
+}
+
 /// Downloads the recommended release asset, verifies SHA-256 (when listed in `SHA256SUMS.txt`),
-/// and either installs in-place (AppImage / standalone binary) or saves the installer package.
+/// and either installs in-place (AppImage / standalone binary) or installs/saves the package.
 pub fn download_and_apply_update(
     check: &UpdateCheckResult,
+    on_progress: impl FnMut(&str),
+) -> Result<UpdateInstallOutcome> {
+    download_and_apply_update_with_installer(check, None, on_progress)
+}
+
+/// Like [`download_and_apply_update`], allowing the caller to select a preferred Linux package manager
+/// (`auto`, `apt-get`, `apt`, `dpkg`, `dnf`, `zypper`, `yum`, `rpm`, `flatpak`, `flatpak-system`,
+/// `software-center`, or `download-only`).
+pub fn download_and_apply_update_with_installer(
+    check: &UpdateCheckResult,
+    preferred_manager: Option<&str>,
     mut on_progress: impl FnMut(&str),
 ) -> Result<UpdateInstallOutcome> {
     let asset = check.recommended_asset.as_ref().ok_or_else(|| {
@@ -660,25 +980,127 @@ pub fn download_and_apply_update(
             })
         }
         InstallMethod::DebianPackage | InstallMethod::RpmPackage | InstallMethod::Flatpak => {
-            let dest_dir = preferred_download_dir();
-            fs::create_dir_all(&dest_dir)?;
-            let dest_path = dest_dir.join(&asset.name);
-            on_progress(&format!("Saving package to {}...", dest_path.display()));
-            fs::copy(&download_path, &dest_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Ensure unprivileged package-manager workers (e.g. `_apt`) can traverse and read the staged file.
+                let _ = fs::set_permissions(work_dir.path(), fs::Permissions::from_mode(0o755));
+                let _ = fs::set_permissions(&download_path, fs::Permissions::from_mode(0o644));
+            }
 
-            let install_hint = match check.install_method {
-                InstallMethod::DebianPackage => {
-                    format!("sudo apt install \"{}\"", dest_path.display())
-                }
-                InstallMethod::RpmPackage => {
-                    format!("sudo dnf install \"{}\"", dest_path.display())
-                }
-                InstallMethod::Flatpak => {
-                    format!("flatpak install --user \"{}\"", dest_path.display())
-                }
-                _ => dest_path.display().to_string(),
-            };
+            let dest_path_for_copy = &download_path;
+            let save_fallback_package =
+                |progress: &mut dyn FnMut(&str)| -> Result<(PathBuf, String)> {
+                    let dest_dir = preferred_download_dir();
+                    fs::create_dir_all(&dest_dir)?;
+                    let dest_path = dest_dir.join(&asset.name);
+                    progress(&format!("Saving package to {}...", dest_path.display()));
+                    fs::copy(dest_path_for_copy, &dest_path)?;
+                    let hint = match check.install_method {
+                        InstallMethod::DebianPackage => {
+                            format!("sudo apt install \"{}\"", dest_path.display())
+                        }
+                        InstallMethod::RpmPackage => {
+                            format!("sudo dnf install \"{}\"", dest_path.display())
+                        }
+                        InstallMethod::Flatpak => {
+                            format!("flatpak install --user \"{}\"", dest_path.display())
+                        }
+                        _ => dest_path.display().to_string(),
+                    };
+                    Ok((dest_path, hint))
+                };
 
+            if let Some(plan) = build_package_install_plan(
+                check.install_method,
+                &download_path,
+                preferred_manager,
+                |t| find_in_path(t).is_some(),
+                is_graphical_session(),
+            ) {
+                if plan.program == "xdg-open" {
+                    let (dest_path, _) = save_fallback_package(&mut on_progress)?;
+                    on_progress(&format!(
+                        "Opening {} in Software Center...",
+                        dest_path.display()
+                    ));
+                    Command::new(&plan.program).arg(&dest_path).spawn()?;
+                    return Ok(UpdateInstallOutcome {
+                        version: check.latest.version.clone(),
+                        installed_in_place: false,
+                        target_path: dest_path.clone(),
+                        message: format!(
+                            "Opened v{} in Software Center ({}). Follow the prompt to complete installation.",
+                            check.latest.version,
+                            dest_path.display()
+                        ),
+                        restart_executable: None,
+                    });
+                }
+
+                if plan.uses_privilege_prompt {
+                    on_progress(&format!(
+                        "Installing v{} via {} (enter your password if prompted)...",
+                        check.latest.version, plan.manager_label
+                    ));
+                } else {
+                    on_progress(&format!(
+                        "Installing v{} via {}...",
+                        check.latest.version, plan.manager_label
+                    ));
+                }
+
+                let (status, stderr) = if plan.program == "sudo" {
+                    let status = Command::new(&plan.program).args(&plan.args).status()?;
+                    (status, String::new())
+                } else {
+                    let output = Command::new(&plan.program).args(&plan.args).output()?;
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    (output.status, stderr)
+                };
+
+                if status.success() {
+                    let exe_path = std::env::current_exe().ok();
+                    return Ok(UpdateInstallOutcome {
+                        version: check.latest.version.clone(),
+                        installed_in_place: true,
+                        target_path: exe_path.clone().unwrap_or_else(|| download_path.clone()),
+                        message: format!(
+                            "Installed v{} via {}. Restart to run the new version.",
+                            check.latest.version, plan.manager_label
+                        ),
+                        restart_executable: exe_path,
+                    });
+                }
+
+                let (dest_path, install_hint) = save_fallback_package(&mut on_progress)?;
+                if plan.program == "pkexec" && status.code() == Some(126) {
+                    return Ok(UpdateInstallOutcome {
+                        version: check.latest.version.clone(),
+                        installed_in_place: false,
+                        target_path: dest_path.clone(),
+                        message: format!(
+                            "Password prompt cancelled. Saved v{} to {}. Install manually with: {install_hint}",
+                            check.latest.version,
+                            dest_path.display()
+                        ),
+                        restart_executable: None,
+                    });
+                }
+
+                let detail = if stderr.is_empty() {
+                    format!("exited with {status}")
+                } else {
+                    stderr
+                };
+                return Err(ScannerError::UpdateFailed(format!(
+                    "Automatic install via {} failed ({detail}). Package saved to {}; install manually with: {install_hint}",
+                    plan.manager_label,
+                    dest_path.display()
+                )));
+            }
+
+            let (dest_path, install_hint) = save_fallback_package(&mut on_progress)?;
             Ok(UpdateInstallOutcome {
                 version: check.latest.version.clone(),
                 installed_in_place: false,
@@ -830,5 +1252,158 @@ mod tests {
             let mode = fs::metadata(&old_exe).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
         }
+    }
+
+    #[test]
+    fn plans_package_manager_installs_with_privilege_prompts() {
+        let deb = Path::new("/tmp/gnome-scanner_0.1.1_amd64.deb");
+        let all_deb = |t: &str| {
+            matches!(
+                t,
+                "pkexec" | "sudo" | "apt-get" | "apt" | "dpkg" | "xdg-open"
+            )
+        };
+
+        let plan_gui =
+            build_package_install_plan(InstallMethod::DebianPackage, deb, None, all_deb, true)
+                .unwrap();
+        assert_eq!(plan_gui.program, "pkexec");
+        assert_eq!(plan_gui.args[0], "apt-get");
+        assert_eq!(
+            plan_gui.args.last().map(String::as_str),
+            Some(deb.to_str().unwrap())
+        );
+        assert!(plan_gui.uses_privilege_prompt);
+
+        let plan_tty =
+            build_package_install_plan(InstallMethod::DebianPackage, deb, None, all_deb, false)
+                .unwrap();
+        assert_eq!(plan_tty.program, "sudo");
+        assert_eq!(plan_tty.args[0], "apt-get");
+        assert!(plan_tty.uses_privilege_prompt);
+
+        let plan_apt = build_package_install_plan(
+            InstallMethod::DebianPackage,
+            deb,
+            Some("apt"),
+            all_deb,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_apt.args,
+            vec!["apt", "install", "-y", deb.to_str().unwrap()]
+        );
+
+        let plan_dpkg = build_package_install_plan(
+            InstallMethod::DebianPackage,
+            deb,
+            Some("dpkg"),
+            all_deb,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_dpkg.args, vec!["dpkg", "-i", deb.to_str().unwrap()]);
+
+        let plan_xdg_fallback = build_package_install_plan(
+            InstallMethod::DebianPackage,
+            deb,
+            None,
+            |t| t == "xdg-open",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_xdg_fallback.program, "xdg-open");
+        assert!(!plan_xdg_fallback.uses_privilege_prompt);
+
+        let rpm = Path::new("/tmp/gnome-scanner-0.1.1-1.fc41.x86_64.rpm");
+        let all_rpm = |t: &str| matches!(t, "pkexec" | "sudo" | "dnf" | "zypper" | "yum" | "rpm");
+        let plan_dnf =
+            build_package_install_plan(InstallMethod::RpmPackage, rpm, None, all_rpm, true)
+                .unwrap();
+        assert_eq!(plan_dnf.program, "pkexec");
+        assert_eq!(
+            plan_dnf.args,
+            vec!["dnf", "install", "-y", rpm.to_str().unwrap()]
+        );
+
+        let plan_zypper = build_package_install_plan(
+            InstallMethod::RpmPackage,
+            rpm,
+            Some("zypper"),
+            all_rpm,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_zypper.args,
+            vec![
+                "zypper",
+                "--non-interactive",
+                "install",
+                "--allow-unsigned-rpm",
+                rpm.to_str().unwrap()
+            ]
+        );
+
+        let plan_rpm =
+            build_package_install_plan(InstallMethod::RpmPackage, rpm, Some("rpm"), all_rpm, false)
+                .unwrap();
+        assert_eq!(plan_rpm.program, "sudo");
+        assert_eq!(plan_rpm.args, vec!["rpm", "-Uvh", rpm.to_str().unwrap()]);
+
+        let flatpak = Path::new("/tmp/gnome-scanner-0.1.1-x86_64.flatpak");
+        let plan_fp_user = build_package_install_plan(
+            InstallMethod::Flatpak,
+            flatpak,
+            None,
+            |t| t == "flatpak",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_fp_user.program, "flatpak");
+        assert!(!plan_fp_user.uses_privilege_prompt);
+
+        let plan_fp_sys = build_package_install_plan(
+            InstallMethod::Flatpak,
+            flatpak,
+            Some("flatpak-system"),
+            |t| matches!(t, "flatpak" | "pkexec"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_fp_sys.program, "pkexec");
+        assert_eq!(plan_fp_sys.args[0], "flatpak");
+        assert!(plan_fp_sys.uses_privilege_prompt);
+
+        let plan_fp_host = build_package_install_plan(
+            InstallMethod::Flatpak,
+            flatpak,
+            None,
+            |t| t == "flatpak-spawn",
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_fp_host.program, "flatpak-spawn");
+        assert_eq!(plan_fp_host.args[0], "--host");
+
+        let plan_sc = build_package_install_plan(
+            InstallMethod::DebianPackage,
+            deb,
+            Some("software-center"),
+            all_deb,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan_sc.program, "xdg-open");
+
+        assert!(build_package_install_plan(
+            InstallMethod::DebianPackage,
+            deb,
+            Some("download-only"),
+            all_deb,
+            true,
+        )
+        .is_none());
     }
 }

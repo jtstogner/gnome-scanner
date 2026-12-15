@@ -3,12 +3,13 @@ use crate::{ui_canvas, ui_dialogs, ui_inspector, ui_sidebar};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use scanner_core::{
-    apply_rotation_and_deskew, check_for_updates, check_worker, compose_email_with_attachment,
-    default_scan_presets, detect_auto_crop, detect_install_method, download_and_apply_update,
-    estimate_skew_angle, export_docx_from_markdown, export_html, export_image, export_json,
-    export_markdown, export_pdf, export_plain_text, export_searchable_pdf, export_tables_csv,
-    export_tables_xlsx, export_to_watch_folder, generate_thumbnail, infer_smart_metadata_from_ocr,
-    list_devices, list_printers, load_settings, print_pdf, probe_capabilities, run_ocr_cancellable,
+    apply_rotation_and_deskew, available_package_managers, check_for_updates, check_worker,
+    compose_email_with_attachment, default_scan_presets, detect_auto_crop, detect_install_method,
+    download_and_apply_update_with_installer, estimate_skew_angle, export_docx_from_markdown,
+    export_html, export_image, export_json, export_markdown, export_pdf, export_plain_text,
+    export_searchable_pdf, export_tables_csv, export_tables_xlsx, export_to_watch_folder,
+    generate_thumbnail, has_auto_installer, infer_smart_metadata_from_ocr, list_devices,
+    list_printers, load_settings, print_pdf, probe_capabilities, run_ocr_cancellable,
     run_setup_ocr_script, save_settings, scan_adf_batch_cancellable, scan_single_cancellable,
     suggest_export_filename, upload_to_paperless_ngx, AnnotationKind, AppSettings, ColorFilter,
     ContentPatch, DocumentSession, ImageExportFormat, OcrEngine, OcrRequestOptions, OcrResult,
@@ -247,6 +248,7 @@ pub struct ScannerApp {
     // GitHub Releases self-update state
     pub(crate) auto_check_updates: bool,
     pub(crate) skipped_update_version: Option<String>,
+    pub(crate) update_package_manager: String,
     pub(crate) is_checking_updates: bool,
     pub(crate) is_updating: bool,
     pub(crate) update_check: Option<UpdateCheckResult>,
@@ -434,6 +436,9 @@ impl ScannerApp {
             error_banner: None,
             auto_check_updates: settings.auto_check_updates,
             skipped_update_version: settings.skipped_update_version,
+            update_package_manager: settings
+                .update_package_manager
+                .unwrap_or_else(|| "auto".to_string()),
             is_checking_updates: false,
             is_updating: false,
             update_check: None,
@@ -581,6 +586,8 @@ impl ScannerApp {
             ocr_scale: Some(self.ocr_scale),
             auto_check_updates: self.auto_check_updates,
             skipped_update_version: self.skipped_update_version.clone(),
+            update_package_manager: Some(self.update_package_manager.clone())
+                .filter(|s| s != "auto"),
             watch_folder: self.watch_folder.clone(),
             paperless_url: if self.paperless_url.trim().is_empty() {
                 None
@@ -627,13 +634,18 @@ impl ScannerApp {
         self.update_outcome = None;
         self.status_message = format!("Downloading update v{}...", check.latest.version);
 
+        let preferred_mgr = self.update_package_manager.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = download_and_apply_update(&check, |msg| {
-                let _ = tx.send(WorkerEvent::UpdateProgress(msg.to_string()));
-                ctx.request_repaint();
-            })
+            let res = download_and_apply_update_with_installer(
+                &check,
+                Some(preferred_mgr.as_str()),
+                |msg| {
+                    let _ = tx.send(WorkerEvent::UpdateProgress(msg.to_string()));
+                    ctx.request_repaint();
+                },
+            )
             .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::UpdateInstallFinished(res));
             ctx.request_repaint();
@@ -3130,6 +3142,11 @@ impl ScannerApp {
                         );
                         let action_label = if check.install_method.supports_in_place_update() {
                             "Update Now"
+                        } else if has_auto_installer(
+                            check.install_method,
+                            Some(&self.update_package_manager),
+                        ) {
+                            "Install Update"
                         } else {
                             "Download Package"
                         };
@@ -3244,6 +3261,39 @@ impl ScannerApp {
                     self.save_current_settings();
                 }
 
+                let method = self
+                    .update_check
+                    .as_ref()
+                    .map(|c| c.install_method)
+                    .unwrap_or_else(detect_install_method);
+                let choices = available_package_managers(method);
+                if !choices.is_empty() {
+                    ui.add_space(4.0);
+                    let mut selected = self.update_package_manager.clone();
+                    if !choices.iter().any(|(id, _)| *id == selected) {
+                        selected = "auto".to_string();
+                    }
+                    let selected_label = choices
+                        .iter()
+                        .find(|(id, _)| *id == selected)
+                        .map(|(_, label)| *label)
+                        .unwrap_or("Auto (Recommended)");
+                    ui.horizontal(|ui| {
+                        ui.label("Package manager:");
+                        egui::ComboBox::from_id_salt("update_pkg_mgr_combo")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in &choices {
+                                    ui.selectable_value(&mut selected, (*id).to_string(), *label);
+                                }
+                            });
+                    });
+                    if selected != self.update_package_manager {
+                        self.update_package_manager = selected;
+                        self.save_current_settings();
+                    }
+                }
+
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -3300,6 +3350,11 @@ impl ScannerApp {
                         ui.horizontal(|ui| {
                             let label = if check.install_method.supports_in_place_update() {
                                 "Update Now"
+                            } else if has_auto_installer(
+                                check.install_method,
+                                Some(&self.update_package_manager),
+                            ) {
+                                "Install Update"
                             } else {
                                 "Download Package"
                             };
