@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           gnome-scanner
-Version:        %{?_version}%{!?_version:0.1.2}
+Version:        %{?_version}%{!?_version:0.1.3}
 Release:        1%{?dist}
 Summary:        Linux document scanner with PDF, image, and Docling OCR export
 
@@ -50,6 +50,9 @@ install -m 0644 share/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeSc
 %{_datadir}/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeScanner.png
 
 %changelog
+* Tue Dec 15 2026 gnome-scanner contributors <maintainers@gnome-scanner.local> - 0.1.3-1
+- Patch release to verify in-app automatic package download and installation
+
 * Tue Dec 15 2026 gnome-scanner contributors <maintainers@gnome-scanner.local> - 0.1.2-1
 - Add automatic package-manager installation with OS password prompt and selectable package manager for .deb/.rpm/.flatpak updates
 
