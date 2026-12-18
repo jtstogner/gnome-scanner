@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import TextIO
 
 from .docx_export import markdown_to_docx
 from .engine import check_environment, run_docling_ocr
@@ -72,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit progress/result/error events as JSON lines",
     )
     parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Run as a persistent warm JSON-lines worker reading requests on stdin",
+    )
+    parser.add_argument(
         "--markdown-to-docx",
         type=Path,
         default=None,
@@ -104,9 +110,69 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def serve_loop(in_stream: TextIO, out_stream: TextIO) -> int:
+    """Processes JSON-line OCR requests sequentially while keeping Docling models cached."""
+    emit_event(out_stream, {"event": "ready"})
+
+    def on_progress(current: int, total: int, message: str) -> None:
+        emit_event(
+            out_stream,
+            {
+                "event": "progress",
+                "current": current,
+                "total": total,
+                "message": message,
+            },
+        )
+
+    for raw_line in in_stream:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            emit_event(out_stream, {"event": "error", "message": f"Invalid JSON request: {exc}"})
+            continue
+
+        if req.get("command") == "shutdown":
+            break
+
+        raw_images = req.get("images") or []
+        if not raw_images:
+            emit_event(out_stream, {"event": "error", "message": "No input images specified"})
+            continue
+
+        image_paths = [Path(p) for p in raw_images]
+        languages = [str(x).strip() for x in (req.get("languages") or ["en"]) if str(x).strip()]
+        if not languages:
+            languages = ["en"]
+
+        try:
+            result = run_docling_ocr(
+                image_paths=image_paths,
+                engine=str(req.get("engine", "auto")),
+                languages=languages,
+                force_full_page_ocr=bool(req.get("force_full_page_ocr", True)),
+                confidence_threshold=float(req.get("confidence_threshold", 0.5)),
+                det_box_thresh=float(req.get("det_box_thresh", 0.5)),
+                ocr_scale=float(req.get("ocr_scale", 3.0)),
+                progress_cb=on_progress,
+                use_cache=True,
+            )
+            emit_event(out_stream, {"event": "result", "data": result.to_dict()})
+        except Exception as exc:
+            emit_event(out_stream, {"event": "error", "message": str(exc)})
+
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.serve:
+        return serve_loop(sys.stdin, sys.stdout)
 
     if args.check:
         status = check_environment()

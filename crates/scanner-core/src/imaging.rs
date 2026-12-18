@@ -1,11 +1,11 @@
 use crate::error::Result;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Opens an image file with a raised 2 GiB decode allocation limit so full-page high-DPI
 /// (e.g. 1200 DPI) scans decode reliably without hitting `image`'s default 512 MiB cap.
@@ -167,6 +167,25 @@ pub struct PageAnnotation {
     pub h: f32,
 }
 
+/// Stamp overlay kind placed non-destructively onto a scanned page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StampKind {
+    Image { path: PathBuf },
+    Text { text: String, color: [u8; 3] },
+}
+
+/// Non-destructive stamp overlay (drawn/imported signature or date/status stamp).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageStamp {
+    pub id: String,
+    pub kind: StampKind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub opacity: f32,
+}
+
 /// Normalized 4-corner perspective quad (`[x, y]` in `0.0..=1.0`, TL -> TR -> BR -> BL).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PerspectiveQuad {
@@ -238,6 +257,8 @@ pub struct PageTransforms {
     pub content_patches: Vec<ContentPatch>,
     /// Manual redaction, paper-erase, and highlight rectangles.
     pub annotations: Vec<PageAnnotation>,
+    /// Signature images and date/text stamps placed on the page.
+    pub stamps: Vec<PageStamp>,
 }
 
 impl Default for PageTransforms {
@@ -256,6 +277,7 @@ impl Default for PageTransforms {
             filter: ColorFilter::Original,
             content_patches: Vec::new(),
             annotations: Vec::new(),
+            stamps: Vec::new(),
         }
     }
 }
@@ -367,6 +389,10 @@ pub fn apply_transforms(source: &DynamicImage, transforms: &PageTransforms) -> D
 
     if !transforms.annotations.is_empty() {
         out = apply_annotations(&out, &transforms.annotations);
+    }
+
+    if !transforms.stamps.is_empty() {
+        out = apply_stamps(&out, &transforms.stamps);
     }
 
     out
@@ -1217,6 +1243,364 @@ pub fn export_image(
     Ok(())
 }
 
+/// Splits an image vertically at `split_ratio` (clamped `0.15..=0.85`) into `(left, right)`.
+pub fn split_image_vertically(
+    img: &DynamicImage,
+    split_ratio: f32,
+) -> (DynamicImage, DynamicImage) {
+    let (w, h) = img.dimensions();
+    if w < 2 || h == 0 {
+        return (img.clone(), img.clone());
+    }
+    let ratio = split_ratio.clamp(0.15, 0.85);
+    let split_x = ((w as f32 * ratio).round() as u32).clamp(1, w - 1);
+    let left = img.crop_imm(0, 0, split_x, h);
+    let right = img.crop_imm(split_x, 0, w - split_x, h);
+    (left, right)
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '#' => [
+            0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000,
+        ],
+        '@' => [
+            0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110,
+        ],
+        _ => [0; 7],
+    }
+}
+
+fn render_text_stamp_rgba(text: &str, color: [u8; 3]) -> RgbaImage {
+    let chars: Vec<char> = if text.trim().is_empty() {
+        vec!['S', 'T', 'A', 'M', 'P']
+    } else {
+        text.trim().chars().take(32).collect()
+    };
+    let char_w = 5u32;
+    let char_h = 7u32;
+    let scale = 4u32;
+    let advance = (char_w + 2) * scale;
+    let pad_x = 14u32;
+    let pad_y = 12u32;
+    let border = 3u32;
+    let w = (chars.len() as u32 * advance).saturating_sub(2 * scale) + pad_x * 2;
+    let h = char_h * scale + pad_y * 2;
+    let mut img = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
+
+    for y in 0..h {
+        for x in 0..w {
+            let on_border = x < border || y < border || x >= w - border || y >= h - border;
+            if on_border {
+                img.put_pixel(x, y, Rgba([color[0], color[1], color[2], 235]));
+            }
+        }
+    }
+
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = glyph_5x7(*ch);
+        let base_x = pad_x + (ci as u32) * advance;
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..char_w {
+                if (bits >> (4 - rx)) & 1 != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = base_x + rx * scale + sx;
+                            let py = pad_y + (ry as u32) * scale + sy;
+                            if px < w && py < h {
+                                img.put_pixel(px, py, Rgba([color[0], color[1], color[2], 255]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    img
+}
+
+/// Rasterizes normalized `[0..1]` freehand signature strokes into a tightly cropped transparent PNG `RgbaImage`.
+pub fn rasterize_signature_strokes(
+    strokes: &[Vec<[f32; 2]>],
+    width: u32,
+    height: u32,
+    ink_rgb: [u8; 3],
+) -> RgbaImage {
+    let w = width.clamp(16, 2000);
+    let h = height.clamp(16, 2000);
+    let mut canvas = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
+    let radius = ((w.min(h) as f32) * 0.014).clamp(1.5, 4.5);
+    let r2 = radius * radius;
+    let r_ceil = radius.ceil() as i32;
+
+    let mut draw_disc = |cx: f32, cy: f32| {
+        let min_x = ((cx.floor() as i32) - r_ceil).max(0);
+        let max_x = ((cx.ceil() as i32) + r_ceil).min(w as i32 - 1);
+        let min_y = ((cy.floor() as i32) - r_ceil).max(0);
+        let max_y = ((cy.ceil() as i32) + r_ceil).min(h as i32 - 1);
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let dx = px as f32 - cx;
+                let dy = py as f32 - cy;
+                if dx * dx + dy * dy <= r2 {
+                    canvas.put_pixel(
+                        px as u32,
+                        py as u32,
+                        Rgba([ink_rgb[0], ink_rgb[1], ink_rgb[2], 255]),
+                    );
+                }
+            }
+        }
+    };
+
+    for stroke in strokes {
+        if stroke.is_empty() {
+            continue;
+        }
+        if stroke.len() == 1 {
+            let p = stroke[0];
+            draw_disc(
+                p[0].clamp(0.0, 1.0) * (w - 1) as f32,
+                p[1].clamp(0.0, 1.0) * (h - 1) as f32,
+            );
+            continue;
+        }
+        for pair in stroke.windows(2) {
+            let x0 = pair[0][0].clamp(0.0, 1.0) * (w - 1) as f32;
+            let y0 = pair[0][1].clamp(0.0, 1.0) * (h - 1) as f32;
+            let x1 = pair[1][0].clamp(0.0, 1.0) * (w - 1) as f32;
+            let y1 = pair[1][1].clamp(0.0, 1.0) * (h - 1) as f32;
+            let dist = ((x1 - x0).hypot(y1 - y0)).max(1.0);
+            let steps = dist.ceil() as u32;
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
+                draw_disc(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            }
+        }
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for (x, y, px) in canvas.enumerate_pixels() {
+        if px.0[3] > 0 {
+            found = true;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !found {
+        return RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
+    }
+    let x0 = min_x.saturating_sub(8);
+    let y0 = min_y.saturating_sub(8);
+    let x1 = (max_x + 9).min(w);
+    let y1 = (max_y + 9).min(h);
+    DynamicImage::ImageRgba8(canvas)
+        .crop_imm(x0, y0, x1 - x0, y1 - y0)
+        .to_rgba8()
+}
+
+/// Alpha-blends signature and date/text stamps onto a copy of `img`.
+pub fn apply_stamps(img: &DynamicImage, stamps: &[PageStamp]) -> DynamicImage {
+    if stamps.is_empty() {
+        return img.clone();
+    }
+    let mut out = img.to_rgb8();
+    let (w, h) = out.dimensions();
+    if w < 2 || h < 2 {
+        return img.clone();
+    }
+
+    for stamp in stamps {
+        let opacity = stamp.opacity.clamp(0.05, 1.0);
+        let dst_x = ((stamp.x.clamp(0.0, 0.98) * w as f32).round() as u32).min(w - 1);
+        let dst_y = ((stamp.y.clamp(0.0, 0.98) * h as f32).round() as u32).min(h - 1);
+        let dst_w = ((stamp.w.clamp(0.02, 1.0) * w as f32).round() as u32).clamp(4, w - dst_x);
+        let dst_h = ((stamp.h.clamp(0.02, 1.0) * h as f32).round() as u32).clamp(4, h - dst_y);
+
+        let overlay_rgba = match &stamp.kind {
+            StampKind::Image { path } => {
+                let Ok(loaded) = open_image(path) else {
+                    continue;
+                };
+                loaded
+                    .resize_exact(dst_w, dst_h, FilterType::Triangle)
+                    .to_rgba8()
+            }
+            StampKind::Text { text, color } => {
+                let rendered = DynamicImage::ImageRgba8(render_text_stamp_rgba(text, *color));
+                rendered
+                    .resize_exact(dst_w, dst_h, FilterType::Triangle)
+                    .to_rgba8()
+            }
+        };
+
+        for sy in 0..dst_h {
+            let py = dst_y + sy;
+            if py >= h {
+                break;
+            }
+            for sx in 0..dst_w {
+                let px = dst_x + sx;
+                if px >= w {
+                    break;
+                }
+                let src_px = overlay_rgba.get_pixel(sx, sy).0;
+                let a = (f32::from(src_px[3]) / 255.0) * opacity;
+                if a <= 0.002 {
+                    continue;
+                }
+                let dst_px = out.get_pixel(px, py).0;
+                let inv = 1.0 - a;
+                let r = (f32::from(src_px[0]) * a + f32::from(dst_px[0]) * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = (f32::from(src_px[1]) * a + f32::from(dst_px[1]) * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (f32::from(src_px[2]) * a + f32::from(dst_px[2]) * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out.put_pixel(px, py, Rgb([r, g, b]));
+            }
+        }
+    }
+
+    DynamicImage::ImageRgb8(out)
+}
+
 /// Generates a fast aspect-preserving thumbnail constrained to `max_dim`.
 pub fn generate_thumbnail(img: &DynamicImage, max_dim: u32) -> DynamicImage {
     let max_dim = max_dim.max(16);
@@ -1560,5 +1944,61 @@ mod tests {
         let out = apply_perspective_dewarp(&DynamicImage::ImageRgba8(img), &quad).to_rgb8();
         assert_eq!(out.get_pixel(5, 5).0, [30, 80, 180]);
         assert_eq!(out.get_pixel(94, 94).0, [30, 80, 180]);
+    }
+
+    #[test]
+    fn split_image_vertically_divides_width_accurately() {
+        let img = sample_image(200, 100);
+        let (left, right) = split_image_vertically(&img, 0.4);
+        assert_eq!(left.dimensions(), (80, 100));
+        assert_eq!(right.dimensions(), (120, 100));
+    }
+
+    #[test]
+    fn signature_rasterization_and_stamps_blend_onto_page() {
+        let sig = rasterize_signature_strokes(
+            &[vec![[0.1, 0.2], [0.5, 0.8], [0.9, 0.3]]],
+            200,
+            80,
+            [20, 40, 120],
+        );
+        assert!(sig.width() > 20 && sig.height() > 10);
+        assert!(sig.pixels().any(|p| p.0[3] == 255));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sig_path = dir.path().join("sig.png");
+        DynamicImage::ImageRgba8(sig).save(&sig_path).unwrap();
+
+        let blank = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 200, Rgb([250, 250, 250])));
+        let stamped = apply_stamps(
+            &blank,
+            &[
+                PageStamp {
+                    id: "s1".into(),
+                    kind: StampKind::Image { path: sig_path },
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.4,
+                    h: 0.2,
+                    opacity: 1.0,
+                },
+                PageStamp {
+                    id: "s2".into(),
+                    kind: StampKind::Text {
+                        text: "2026-12-18".into(),
+                        color: [190, 25, 25],
+                    },
+                    x: 0.1,
+                    y: 0.5,
+                    w: 0.5,
+                    h: 0.15,
+                    opacity: 1.0,
+                },
+            ],
+        )
+        .to_rgb8();
+
+        // Top-left border of the text stamp box is red
+        assert!(stamped.get_pixel(20, 100).0[0] > 150);
     }
 }

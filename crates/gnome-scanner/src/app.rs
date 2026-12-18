@@ -3,22 +3,25 @@ use crate::{ui_canvas, ui_dialogs, ui_inspector, ui_sidebar};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use scanner_core::{
-    apply_rotation_and_deskew, available_package_managers, check_for_updates, check_worker,
-    compose_email_with_attachment, deduplicate_devices, default_scan_presets, detect_auto_crop,
-    detect_install_method, device_identity_key, download_and_apply_update_with_installer,
-    estimate_skew_angle, export_docx_from_markdown, export_html, export_image, export_json,
-    export_markdown, export_pdf, export_plain_text, export_searchable_pdf, export_tables_csv,
-    export_tables_xlsx, export_to_watch_folder, generate_thumbnail, has_auto_installer,
-    infer_smart_metadata_from_ocr, list_devices, list_printers, load_settings, open_image,
-    print_pdf, probe_capabilities_for_source, run_ocr_cancellable, run_setup_ocr_script,
-    save_settings, scan_adf_batch_cancellable, scan_single_cancellable, suggest_export_filename,
+    active_scanner_backend, apply_rotation_and_deskew, available_package_managers,
+    check_cached_devices, check_for_updates, check_worker, compose_email_with_attachment,
+    deduplicate_devices, default_documents_folder, default_images_folder, default_scan_presets,
+    detect_auto_crop, detect_install_method, device_identity_key,
+    download_and_apply_update_with_installer, estimate_skew_angle, export_docx_from_markdown,
+    export_html, export_image, export_json, export_markdown, export_pdf, export_plain_text,
+    export_searchable_pdf, export_tables_csv, export_tables_xlsx, export_to_watch_folder,
+    find_pii_blocks, generate_thumbnail, has_auto_installer, infer_smart_metadata_from_ocr,
+    list_devices, list_printers, load_settings, open_image, print_pdf,
+    probe_capabilities_for_source, rasterize_signature_strokes, run_ocr_cancellable,
+    run_setup_ocr_script, save_settings, scan_adf_batch_with_decoded, scan_single_with_decoded,
+    shutdown_warm_ocr_worker, suggest_export_filename, today_date_string, unique_path_in_dir,
     upload_to_paperless_ngx, AnnotationKind, AppSettings, ColorFilter, ContentPatch,
     DocumentSession, ImageExportFormat, OcrEngine, OcrRequestOptions, OcrResult, PageAnnotation,
-    PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage, Rotation, ScanJobConfig,
-    ScanPreset, ScanRegionMm, ScannerCapabilities, ScannerDevice, ScannerError, UpdateCheckResult,
-    UpdateInstallOutcome, WorkerStatus, CURRENT_VERSION,
+    PageStamp, PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage, Rotation,
+    ScanJobConfig, ScanPreset, ScanRegionMm, ScannerCapabilities, ScannerDevice, ScannerError,
+    StampKind, UpdateCheckResult, UpdateInstallOutcome, WorkerStatus, CURRENT_VERSION,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -28,6 +31,19 @@ use std::time::{Duration, Instant};
 const PREVIEW_MAX_DIM: u32 = 1800;
 const DRAFT_MAX_DIM: u32 = 900;
 const THUMB_PROXY_MAX_DIM: u32 = 220;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanIntent {
+    Image,
+    Document,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomMode {
+    FitPage,
+    FitWidth,
+    Manual,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InspectorTab {
@@ -84,6 +100,10 @@ pub(crate) enum CropHandle {
 
 pub(crate) enum WorkerEvent {
     DevicesLoaded(Result<Vec<ScannerDevice>, String>),
+    CachedDevicesChecked {
+        online_devices: Vec<ScannerDevice>,
+        capabilities: Option<(String, ScannerCapabilities)>,
+    },
     CapabilitiesLoaded {
         device: String,
         auto_discover_on_fail: bool,
@@ -93,6 +113,7 @@ pub(crate) enum WorkerEvent {
     ScanProgress {
         fraction: f32,
         message: String,
+        preview: Option<Arc<DynamicImage>>,
     },
     PageScanned {
         path: PathBuf,
@@ -102,7 +123,15 @@ pub(crate) enum WorkerEvent {
         auto_crop: bool,
         filter: Option<ColorFilter>,
         enter_crop_mode: bool,
+        decoded_image: Option<DynamicImage>,
     },
+    PageDecoded {
+        page_id: String,
+        preview: DynamicImage,
+        draft: DynamicImage,
+        thumb: DynamicImage,
+    },
+    PageDecodeFailed(String),
     ScanFinished(Result<usize, String>),
     OcrStatusChecked(Result<WorkerStatus, String>),
     OcrProgress {
@@ -113,7 +142,10 @@ pub(crate) enum WorkerEvent {
     OcrFinished(Result<OcrResult, String>),
     OcrInstallLog(String),
     OcrInstallFinished(Result<(), String>),
-    ExportFinished(Result<String, String>),
+    ExportFinished {
+        result: Result<String, String>,
+        saved_path: Option<PathBuf>,
+    },
     UpdateCheckFinished {
         silent: bool,
         result: Result<UpdateCheckResult, String>,
@@ -137,20 +169,26 @@ struct DemoCaptureState {
 pub struct ScannerApp {
     pub(crate) session: DocumentSession,
     pub(crate) selected_page: Option<usize>,
+    pub(crate) selected_pages: BTreeSet<usize>,
 
     // Theme & layout
     pub(crate) dark_mode: bool,
     pub(crate) show_inspector: bool,
     pub(crate) inspector_tab: InspectorTab,
     pub(crate) ocr_preview_tab: OcrPreviewTab,
-    pub(crate) fit_to_view: bool,
+    pub(crate) zoom_mode: ZoomMode,
     pub(crate) zoom: f32,
+    pub(crate) pending_scroll_offset: Option<egui::Vec2>,
+    pub(crate) compare_mode: bool,
+    pub(crate) compare_split: f32,
 
     // Interactive canvas tools
     pub(crate) crop_mode: bool,
     pub(crate) active_crop_handle: Option<CropHandle>,
     pub(crate) dewarp_mode: bool,
     pub(crate) active_dewarp_corner: Option<usize>,
+    pub(crate) book_split_mode: bool,
+    pub(crate) book_split_ratio: f32,
     pub(crate) annotation_tool: AnnotationTool,
     pub(crate) drawing_annotation: Option<([f32; 2], [f32; 2])>,
     pub(crate) annotation_counter: u64,
@@ -164,6 +202,19 @@ pub struct ScannerApp {
     pub(crate) search_match_idx: usize,
     pub(crate) content_undo_stack: Vec<ContentUndoEntry>,
     pub(crate) content_redo_stack: Vec<ContentUndoEntry>,
+
+    // Signature & Date stamp tool
+    pub(crate) show_signature_dialog: bool,
+    pub(crate) sig_strokes: Vec<Vec<[f32; 2]>>,
+    pub(crate) sig_active_stroke: Option<Vec<[f32; 2]>>,
+    pub(crate) sig_ink_color: [u8; 3],
+    pub(crate) saved_signature_path: Option<PathBuf>,
+    pub(crate) stamp_date_text: String,
+    pub(crate) stamp_text_color: [u8; 3],
+    pub(crate) placing_stamp: Option<StampKind>,
+    pub(crate) selected_stamp_id: Option<String>,
+    pub(crate) dragging_stamp: Option<(String, bool)>,
+    pub(crate) stamp_counter: u64,
 
     // Scanner hardware & preset state
     pub(crate) all_devices: Vec<ScannerDevice>,
@@ -204,8 +255,18 @@ pub struct ScannerApp {
     pub(crate) image_quality: u8,
     pub(crate) image_scope: ImageExportScope,
     pub(crate) last_export_dir: Option<PathBuf>,
+    pub(crate) last_saved_path: Option<PathBuf>,
+    pub(crate) recent_sessions: Vec<PathBuf>,
+    pub(crate) images_folder: PathBuf,
+    pub(crate) documents_folder: PathBuf,
+    pub(crate) auto_save_scans: bool,
+    pub(crate) active_scan_intent: ScanIntent,
+    last_scan_was_preview: bool,
+    scan_start_page_count: usize,
 
     // Workflow dialogs & external integrations
+    pub(crate) show_settings_dialog: bool,
+    pub(crate) show_shortcuts_dialog: bool,
     pub(crate) show_presets_dialog: bool,
     pub(crate) editing_preset_idx: Option<usize>,
     pub(crate) show_print_dialog: bool,
@@ -237,6 +298,10 @@ pub struct ScannerApp {
     // Async background tasks & cancellation
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
+    decode_tx: Sender<(String, PathBuf, egui::Context)>,
+    pub(crate) pending_decodes: HashSet<String>,
+    failed_decodes: HashSet<String>,
+    pub(crate) live_scan_preview: Option<(TextureHandle, [u32; 2])>,
     pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) is_discovering: bool,
     pub(crate) discovery_started_at: Option<Instant>,
@@ -266,6 +331,7 @@ pub struct ScannerApp {
     pub(crate) app_icon_tex: Option<TextureHandle>,
     preview_source_cache: Option<(String, DynamicImage, DynamicImage)>,
     thumb_source_cache: HashMap<String, DynamicImage>,
+    raw_preview_cache: Option<(String, TextureHandle, [u32; 2])>,
     preview_cache: Option<(String, PageTransforms, bool, TextureHandle, [u32; 2])>,
     uncropped_cache: Option<(String, PageTransforms, bool, TextureHandle, [u32; 2])>,
     thumb_cache: HashMap<String, (PageTransforms, TextureHandle)>,
@@ -279,32 +345,77 @@ impl ScannerApp {
         apply_adwaita_theme(&cc.egui_ctx, dark_mode);
 
         let (tx, rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::channel::<(String, PathBuf, egui::Context)>();
+        let tx_decode = tx.clone();
+        std::thread::spawn(move || {
+            while let Ok((page_id, path, ctx)) = decode_rx.recv() {
+                let evt = match open_image(&path) {
+                    Ok(raw) => {
+                        let (preview, draft, thumb) = build_page_proxies(raw);
+                        WorkerEvent::PageDecoded {
+                            page_id,
+                            preview,
+                            draft,
+                            thumb,
+                        }
+                    }
+                    Err(_) => WorkerEvent::PageDecodeFailed(page_id),
+                };
+                if tx_decode.send(evt).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
         if let Some(legacy_dir) = dirs::data_local_dir().map(|d| d.join("gnome-scanner/session")) {
             let _ = std::fs::remove_dir_all(&legacy_dir);
         }
         let session = DocumentSession::new().expect("Failed to create temp document session");
         let selected_page = None;
 
-        let (devices, selected_device_idx, preferred_device_name, caps, startup_status) =
+        let mut cached_list: Vec<ScannerDevice> = settings
+            .cached_devices
+            .clone()
+            .into_iter()
+            .filter(ScannerDevice::is_valid)
+            .collect();
+        if cached_list.is_empty() {
             if let Some(saved_dev) = settings.last_device.clone().filter(ScannerDevice::is_valid) {
-                let name = saved_dev.name.clone();
-                let saved_caps = settings.last_capabilities.clone().unwrap_or_default();
-                (
-                    vec![saved_dev],
-                    Some(0),
-                    Some(name),
-                    saved_caps,
-                    "Searching for scanners...".to_string(),
-                )
-            } else {
-                (
-                    Vec::new(),
-                    None,
-                    None,
-                    ScannerCapabilities::default(),
-                    "Searching for scanners...".to_string(),
-                )
-            };
+                cached_list.push(saved_dev);
+            }
+        }
+        let has_cached = !cached_list.is_empty();
+        let all_devices = cached_list;
+        let devices = if settings.show_all_backends {
+            all_devices.clone()
+        } else {
+            deduplicate_devices(&all_devices)
+        };
+        let saved_last_name = settings.last_device.as_ref().map(|d| d.name.clone());
+        let saved_last_id = settings.last_device.as_ref().map(device_identity_key);
+        let selected_device_idx = if devices.is_empty() {
+            None
+        } else {
+            saved_last_name
+                .as_deref()
+                .and_then(|pref| devices.iter().position(|d| d.name == pref))
+                .or_else(|| {
+                    saved_last_id
+                        .as_ref()
+                        .and_then(|id| devices.iter().position(|d| &device_identity_key(d) == id))
+                })
+                .or(Some(0))
+        };
+        let preferred_device_name = selected_device_idx
+            .and_then(|i| devices.get(i))
+            .map(|d| d.name.clone())
+            .or(saved_last_name);
+        let caps = settings.last_capabilities.clone().unwrap_or_default();
+        let startup_status = if has_cached {
+            "Checking cached scanner(s)...".to_string()
+        } else {
+            "Searching for scanners...".to_string()
+        };
 
         let selected_source = settings
             .last_source
@@ -347,16 +458,22 @@ impl ScannerApp {
         let mut app = Self {
             session,
             selected_page,
+            selected_pages: BTreeSet::new(),
             dark_mode,
             show_inspector: true,
             inspector_tab: InspectorTab::Enhance,
             ocr_preview_tab: OcrPreviewTab::Markdown,
-            fit_to_view: true,
+            zoom_mode: ZoomMode::FitPage,
             zoom: 1.0,
+            pending_scroll_offset: None,
+            compare_mode: false,
+            compare_split: 0.5,
             crop_mode: false,
             active_crop_handle: None,
             dewarp_mode: false,
             active_dewarp_corner: None,
+            book_split_mode: false,
+            book_split_ratio: 0.5,
             annotation_tool: AnnotationTool::None,
             drawing_annotation: None,
             annotation_counter: 0,
@@ -370,7 +487,18 @@ impl ScannerApp {
             search_match_idx: 0,
             content_undo_stack: Vec::new(),
             content_redo_stack: Vec::new(),
-            all_devices: devices.clone(),
+            show_signature_dialog: false,
+            sig_strokes: Vec::new(),
+            sig_active_stroke: None,
+            sig_ink_color: [20, 30, 60],
+            saved_signature_path: settings.saved_signature_path.filter(|p| p.is_file()),
+            stamp_date_text: today_date_string(),
+            stamp_text_color: [192, 28, 40],
+            placing_stamp: None,
+            selected_stamp_id: None,
+            dragging_stamp: None,
+            stamp_counter: 0,
+            all_devices,
             devices,
             selected_device_idx,
             preferred_device_name,
@@ -402,6 +530,22 @@ impl ScannerApp {
             image_quality: 90,
             image_scope: ImageExportScope::AllPages,
             last_export_dir: settings.last_export_dir,
+            last_saved_path: None,
+            recent_sessions: settings
+                .recent_sessions
+                .into_iter()
+                .filter(|p| p.is_dir())
+                .collect(),
+            images_folder: settings.images_folder.unwrap_or_else(default_images_folder),
+            documents_folder: settings
+                .documents_folder
+                .unwrap_or_else(default_documents_folder),
+            auto_save_scans: settings.auto_save_scans,
+            active_scan_intent: ScanIntent::Document,
+            last_scan_was_preview: false,
+            scan_start_page_count: 0,
+            show_settings_dialog: false,
+            show_shortcuts_dialog: false,
             show_presets_dialog: false,
             editing_preset_idx: Some(0),
             show_print_dialog: false,
@@ -429,6 +573,10 @@ impl ScannerApp {
             ocr_install_log: Vec::new(),
             tx,
             rx,
+            decode_tx,
+            pending_decodes: HashSet::new(),
+            failed_decodes: HashSet::new(),
+            live_scan_preview: None,
             cancel_flag: None,
             is_discovering: false,
             discovery_started_at: None,
@@ -456,6 +604,7 @@ impl ScannerApp {
             app_icon_tex,
             preview_source_cache: None,
             thumb_source_cache: HashMap::new(),
+            raw_preview_cache: None,
             preview_cache: None,
             uncropped_cache: None,
             thumb_cache: HashMap::new(),
@@ -480,6 +629,7 @@ impl ScannerApp {
                 Some("Sample Page 2 (Flatbed)".to_string()),
             );
             app.selected_page = Some(0);
+            app.selected_pages = [0].into_iter().collect();
             app.pdf_title = "Quarterly Greenhouse Sensor Report".to_string();
             app.devices = vec![ScannerDevice {
                 name: "escl:sample-mfp-01".to_string(),
@@ -541,7 +691,11 @@ impl ScannerApp {
             return app;
         }
 
-        app.refresh_devices(&cc.egui_ctx);
+        if has_cached {
+            app.check_cached_devices_async(&cc.egui_ctx);
+        } else {
+            app.refresh_devices(&cc.egui_ctx);
+        }
         app.refresh_worker_status(&cc.egui_ctx);
         if app.auto_check_updates {
             app.check_for_updates_async(&cc.egui_ctx, true);
@@ -577,6 +731,7 @@ impl ScannerApp {
             .and_then(|i| self.devices.get(i))
             .cloned();
         let settings = AppSettings {
+            cached_devices: self.all_devices.clone(),
             last_device,
             last_capabilities: Some(self.capabilities.clone()),
             last_source: Some(self.selected_source.clone()),
@@ -585,6 +740,10 @@ impl ScannerApp {
             include_video_devices: self.include_video_devices,
             show_all_backends: self.show_all_backends,
             last_export_dir: self.last_export_dir.clone(),
+            watch_folder: self.watch_folder.clone(),
+            images_folder: Some(self.images_folder.clone()),
+            documents_folder: Some(self.documents_folder.clone()),
+            auto_save_scans: self.auto_save_scans,
             dark_mode: Some(self.dark_mode),
             presets: self.presets.clone(),
             ocr_confidence: Some(self.ocr_confidence),
@@ -594,7 +753,6 @@ impl ScannerApp {
             skipped_update_version: self.skipped_update_version.clone(),
             update_package_manager: Some(self.update_package_manager.clone())
                 .filter(|s| s != "auto"),
-            watch_folder: self.watch_folder.clone(),
             paperless_url: if self.paperless_url.trim().is_empty() {
                 None
             } else {
@@ -606,6 +764,8 @@ impl ScannerApp {
                 Some(self.paperless_token.trim().to_string())
             },
             paperless_tags: self.paperless_tags.clone(),
+            recent_sessions: self.recent_sessions.clone(),
+            saved_signature_path: self.saved_signature_path.clone(),
         };
         let _ = save_settings(&settings);
     }
@@ -768,6 +928,66 @@ impl ScannerApp {
         });
     }
 
+    pub(crate) fn check_cached_devices_async(&mut self, ctx: &egui::Context) {
+        if self.all_devices.is_empty() {
+            self.refresh_devices(ctx);
+            return;
+        }
+        self.is_probing_capabilities = true;
+        self.probing_started_at = Some(Instant::now());
+        if !self.is_busy() {
+            self.status_message = "Checking cached scanner(s)...".to_string();
+        }
+        let cached = self.all_devices.clone();
+        let preferred = self.preferred_device_name.clone();
+        let include_video = self.include_video_devices;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let (online_devices, capabilities) = check_cached_devices(
+                &cached,
+                preferred.as_deref(),
+                include_video,
+                Duration::from_secs(12),
+            );
+            let _ = tx.send(WorkerEvent::CachedDevicesChecked {
+                online_devices,
+                capabilities,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_loaded_capabilities(&mut self, caps: ScannerCapabilities) {
+        if !caps.sources.contains(&self.selected_source) {
+            self.selected_source = caps
+                .flatbed_source_name
+                .clone()
+                .or_else(|| caps.sources.first().cloned())
+                .unwrap_or_else(|| "Flatbed".to_string());
+        }
+        if !caps.modes.contains(&self.selected_mode) {
+            self.selected_mode = caps
+                .modes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Color".to_string());
+        }
+        if !caps.resolutions.contains(&self.selected_dpi) {
+            self.selected_dpi = if caps.resolutions.contains(&300) {
+                300
+            } else {
+                *caps.resolutions.first().unwrap_or(&300)
+            };
+        }
+        self.capabilities = caps;
+        if !self.is_busy() {
+            self.status_message = format!("Ready — {}", self.capabilities.summary());
+        }
+        self.save_current_settings();
+    }
+
     pub(crate) fn apply_device_list(&mut self, ctx: &egui::Context, probe_selected: bool) {
         let prev_identity = self
             .selected_device_idx
@@ -893,6 +1113,25 @@ impl ScannerApp {
     }
 
     pub(crate) fn start_scan(&mut self, ctx: &egui::Context) {
+        match self.active_scan_intent {
+            ScanIntent::Image => self.start_scan_image(ctx),
+            ScanIntent::Document => self.start_scan_document(ctx),
+        }
+    }
+
+    pub(crate) fn start_scan_image(&mut self, ctx: &egui::Context) {
+        self.active_scan_intent = ScanIntent::Image;
+        self.show_inspector = true;
+        self.inspector_tab = InspectorTab::Enhance;
+        let batch_adf = self.is_adf_selected();
+        let dpi = self.selected_dpi;
+        self.start_scan_internal(ctx, batch_adf, dpi, None, false);
+    }
+
+    pub(crate) fn start_scan_document(&mut self, ctx: &egui::Context) {
+        self.active_scan_intent = ScanIntent::Document;
+        self.show_inspector = true;
+        self.inspector_tab = InspectorTab::Ocr;
         let batch_adf = self.is_adf_selected();
         let dpi = self.selected_dpi;
         self.start_scan_internal(ctx, batch_adf, dpi, None, false);
@@ -952,6 +1191,8 @@ impl ScannerApp {
         self.is_scanning = true;
         self.scan_started_at = Some(Instant::now());
         self.scan_progress = None;
+        self.last_scan_was_preview = enter_crop_mode;
+        self.scan_start_page_count = self.session.len();
         self.error_banner = None;
         self.progress_fraction = None;
 
@@ -1033,12 +1274,12 @@ impl ScannerApp {
                 let ctx_page = ctx.clone();
                 let tx_prog = tx.clone();
                 let ctx_prog = ctx.clone();
-                let res = scan_adf_batch_cancellable(
+                let res = scan_adf_batch_with_decoded(
                     &config,
                     &batch_dir,
                     Duration::from_secs(180),
                     Some(cancel),
-                    move |path| {
+                    move |path, decoded_image| {
                         count += 1;
                         let _ = tx_page.send(WorkerEvent::PageScanned {
                             path,
@@ -1048,6 +1289,7 @@ impl ScannerApp {
                             auto_crop,
                             filter,
                             enter_crop_mode: false,
+                            decoded_image,
                         });
                         ctx_page.request_repaint();
                     },
@@ -1055,6 +1297,7 @@ impl ScannerApp {
                         let _ = tx_prog.send(WorkerEvent::ScanProgress {
                             fraction: prog.fraction,
                             message: prog.message,
+                            preview: prog.preview_image,
                         });
                         ctx_prog.request_repaint();
                     },
@@ -1096,7 +1339,7 @@ impl ScannerApp {
             std::thread::spawn(move || {
                 let tx_prog = tx.clone();
                 let ctx_prog = ctx.clone();
-                let res = scan_single_cancellable(
+                let res = scan_single_with_decoded(
                     &config,
                     &dest,
                     scan_timeout,
@@ -1105,12 +1348,13 @@ impl ScannerApp {
                         let _ = tx_prog.send(WorkerEvent::ScanProgress {
                             fraction: prog.fraction,
                             message: prog.message,
+                            preview: prog.preview_image,
                         });
                         ctx_prog.request_repaint();
                     },
                 );
                 match res {
-                    Ok(path) => {
+                    Ok((path, decoded_image)) => {
                         let _ = tx.send(WorkerEvent::PageScanned {
                             path,
                             dpi: effective_dpi,
@@ -1119,6 +1363,7 @@ impl ScannerApp {
                             auto_crop,
                             filter,
                             enter_crop_mode,
+                            decoded_image,
                         });
                         let _ = tx.send(WorkerEvent::ScanFinished(Ok(1)));
                     }
@@ -1210,6 +1455,7 @@ impl ScannerApp {
 
         if let Some(idx) = first_added {
             self.selected_page = Some(idx);
+            self.selected_pages = [idx].into_iter().collect();
         }
         if total_added > 0 {
             self.invalidate_ocr();
@@ -1224,7 +1470,7 @@ impl ScannerApp {
         };
         let angle = {
             let Some((preview_proxy, _draft_proxy)) =
-                self.ensure_preview_sources(&page.id, &page.source_path)
+                self.load_preview_sources_sync(&page.id, &page.source_path)
             else {
                 return;
             };
@@ -1253,7 +1499,7 @@ impl ScannerApp {
         };
         let crop = {
             let Some((preview_proxy, _draft_proxy)) =
-                self.ensure_preview_sources(&page.id, &page.source_path)
+                self.load_preview_sources_sync(&page.id, &page.source_path)
             else {
                 return;
             };
@@ -1300,10 +1546,113 @@ impl ScannerApp {
     fn sync_selected_page_after_history(&mut self) {
         if self.session.is_empty() {
             self.selected_page = None;
-        } else if let Some(sel) = self.selected_page {
-            self.selected_page = Some(sel.min(self.session.len() - 1));
+            self.selected_pages.clear();
         } else {
-            self.selected_page = Some(0);
+            let len = self.session.len();
+            self.selected_pages.retain(|&i| i < len);
+            let next = if let Some(sel) = self.selected_page {
+                sel.min(len - 1)
+            } else {
+                0
+            };
+            self.selected_page = Some(next);
+            if self.selected_pages.is_empty() {
+                self.selected_pages.insert(next);
+            }
+        }
+    }
+
+    pub(crate) fn select_single_page(&mut self, idx: usize) {
+        if idx < self.session.len() {
+            self.selected_page = Some(idx);
+            self.selected_pages.clear();
+            self.selected_pages.insert(idx);
+            self.selected_stamp_id = None;
+        }
+    }
+
+    pub(crate) fn rotate_selected_pages_cw(&mut self) {
+        let mut indices: Vec<usize> = self
+            .selected_pages
+            .iter()
+            .copied()
+            .filter(|&i| i < self.session.len())
+            .collect();
+        if indices.is_empty() {
+            if let Some(sel) = self.selected_page {
+                indices.push(sel);
+            }
+        }
+        if indices.is_empty() {
+            return;
+        }
+        self.session.record_undo_point();
+        for &idx in &indices {
+            if let Some(p) = self.session.pages_mut().get_mut(idx) {
+                p.transforms.rotation = p.transforms.rotation.rotate_cw();
+            }
+        }
+        let _ = self.session.save_manifest();
+        self.invalidate_ocr();
+        self.status_message = format!("Rotated {} page(s) 90° CW", indices.len());
+    }
+
+    pub(crate) fn delete_selected_pages(&mut self) {
+        let mut indices: Vec<usize> = self
+            .selected_pages
+            .iter()
+            .copied()
+            .filter(|&i| i < self.session.len())
+            .collect();
+        if indices.is_empty() {
+            if let Some(sel) = self.selected_page {
+                indices.push(sel);
+            }
+        }
+        if indices.is_empty() {
+            return;
+        }
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        let count = indices.len();
+        self.session.record_undo_point();
+        for idx in indices {
+            if idx < self.session.len() {
+                let id = self.session.pages()[idx].id.clone();
+                self.session.pages_mut().remove(idx);
+                self.remove_thumb_from_cache(&id);
+            }
+        }
+        let _ = self.session.save_manifest();
+        self.selected_pages.clear();
+        self.sync_selected_page_after_history();
+        self.invalidate_ocr();
+        self.status_message = format!("Removed {count} page(s)");
+    }
+
+    pub(crate) fn split_selected_page(&mut self, page_idx: usize) {
+        if page_idx >= self.session.len() {
+            return;
+        }
+        let old_id = self.session.pages()[page_idx].id.clone();
+        match self
+            .session
+            .split_page_vertically(page_idx, self.book_split_ratio)
+        {
+            Ok((left_idx, right_idx)) => {
+                self.remove_thumb_from_cache(&old_id);
+                self.book_split_mode = false;
+                self.selected_page = Some(left_idx);
+                self.selected_pages = [left_idx, right_idx].into_iter().collect();
+                self.invalidate_ocr();
+                self.status_message = format!(
+                    "Split page into pages #{} & #{}",
+                    left_idx + 1,
+                    right_idx + 1
+                );
+            }
+            Err(e) => {
+                self.error_banner = Some(format!("Failed to split page: {e}"));
+            }
         }
     }
 
@@ -1704,7 +2053,12 @@ impl ScannerApp {
             })
             .set_file_name(&default_name)
             .add_filter("PDF Document", &["pdf"]);
-        if let Some(ref dir) = self.last_export_dir {
+        let default_dir = if self.documents_folder.is_dir() {
+            Some(self.documents_folder.clone())
+        } else {
+            self.last_export_dir.clone()
+        };
+        if let Some(ref dir) = default_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
             }
@@ -1736,13 +2090,82 @@ impl ScannerApp {
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
+            let out_clone = output_path.clone();
             let res = match ocr_clone {
                 Some(ref ocr) => export_searchable_pdf(&rendered, ocr, &output_path, &opts),
                 None => export_pdf(&rendered, &output_path, &opts),
             }
             .map(|_| format!("Saved PDF to {}", output_path.display()))
             .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            let saved_path = res.is_ok().then_some(out_clone);
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn export_selected_pages_pdf_dialog(&mut self, ctx: &egui::Context) {
+        let indices: Vec<usize> = self
+            .selected_pages
+            .iter()
+            .copied()
+            .filter(|&i| i < self.session.len())
+            .collect();
+        if indices.is_empty() {
+            self.error_banner = Some("No pages selected to export.".into());
+            return;
+        }
+        let default_name =
+            suggest_export_filename(Some(&format!("{}-selection", self.pdf_title)), "pdf");
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export Selected Pages as PDF")
+            .set_file_name(&default_name)
+            .add_filter("PDF Document", &["pdf"]);
+        let default_dir = if self.documents_folder.is_dir() {
+            Some(self.documents_folder.clone())
+        } else {
+            self.last_export_dir.clone()
+        };
+        if let Some(ref dir) = default_dir {
+            if dir.is_dir() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+        let Some(output_path) = dialog.save_file() else {
+            return;
+        };
+        if let Some(parent) = output_path.parent() {
+            self.last_export_dir = Some(parent.to_path_buf());
+            self.save_current_settings();
+        }
+        let rendered_pairs = match self.session.render_pages(&indices) {
+            Ok(items) => items,
+            Err(e) => {
+                self.error_banner = Some(format!("Failed to render selected pages: {e}"));
+                return;
+            }
+        };
+        let rendered: Vec<RenderedPage> = rendered_pairs
+            .into_iter()
+            .map(|(image, dpi)| RenderedPage { image, dpi })
+            .collect();
+        let opts = self.build_pdf_export_options();
+        self.is_exporting = true;
+        self.status_message = format!("Writing {} selected page(s) to PDF...", rendered.len());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let out_clone = output_path.clone();
+            let res = export_pdf(&rendered, &output_path, &opts)
+                .map(|_| format!("Saved selected pages PDF to {}", output_path.display()))
+                .map_err(|e| e.to_string());
+            let saved_path = res.is_ok().then_some(out_clone);
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path,
+            });
             ctx.request_repaint();
         });
     }
@@ -1767,7 +2190,12 @@ impl ScannerApp {
                     .set_title("Save Page Image")
                     .set_file_name(&default_name)
                     .add_filter(fmt.label(), &[fmt.extension()]);
-                if let Some(ref dir) = self.last_export_dir {
+                let default_dir = if self.images_folder.is_dir() {
+                    Some(self.images_folder.clone())
+                } else {
+                    self.last_export_dir.clone()
+                };
+                if let Some(ref dir) = default_dir {
                     if dir.is_dir() {
                         dialog = dialog.set_directory(dir);
                     }
@@ -1792,17 +2220,27 @@ impl ScannerApp {
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
+                    let dest_clone = dest.clone();
                     let res = export_image(&rendered, &dest, fmt, quality)
                         .map(|_| format!("Saved image to {}", dest.display()))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(WorkerEvent::ExportFinished(res));
+                    let saved_path = res.is_ok().then_some(dest_clone);
+                    let _ = tx.send(WorkerEvent::ExportFinished {
+                        result: res,
+                        saved_path,
+                    });
                     ctx.request_repaint();
                 });
             }
             ImageExportScope::AllPages => {
                 let mut dialog =
                     rfd::FileDialog::new().set_title("Choose Folder for Exported Images");
-                if let Some(ref dir) = self.last_export_dir {
+                let default_dir = if self.images_folder.is_dir() {
+                    Some(self.images_folder.clone())
+                } else {
+                    self.last_export_dir.clone()
+                };
+                if let Some(ref dir) = default_dir {
                     if dir.is_dir() {
                         dialog = dialog.set_directory(dir);
                     }
@@ -1839,7 +2277,11 @@ impl ScannerApp {
                         Some(err) => Err(err),
                         None => Ok(format!("Exported {count} image(s) to {}", dir.display())),
                     };
-                    let _ = tx.send(WorkerEvent::ExportFinished(res));
+                    let saved_path = res.is_ok().then_some(dir);
+                    let _ = tx.send(WorkerEvent::ExportFinished {
+                        result: res,
+                        saved_path,
+                    });
                     ctx.request_repaint();
                 });
             }
@@ -1867,12 +2309,16 @@ impl ScannerApp {
             .set_title(title)
             .set_file_name(&default_name)
             .add_filter(title, &[ext]);
-        if let Some(ref dir) = self.last_export_dir {
+        let default_dir = if self.documents_folder.is_dir() {
+            Some(self.documents_folder.clone())
+        } else {
+            self.last_export_dir.clone()
+        };
+        if let Some(ref dir) = default_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
             }
         }
-
         let Some(path) = dialog.save_file() else {
             return;
         };
@@ -1894,6 +2340,7 @@ impl ScannerApp {
         match res {
             Ok(()) => {
                 self.status_message = format!("Saved OCR output to {}", path.display());
+                self.last_saved_path = Some(path);
                 self.error_banner = None;
             }
             Err(e) => {
@@ -1983,8 +2430,307 @@ impl ScannerApp {
             });
         }
         let _ = self.session.save_manifest();
+        self.invalidating_after_ann_or_stamp(kind.label());
+    }
+
+    fn invalidating_after_ann_or_stamp(&mut self, label: &str) {
         self.invalidate_ocr();
-        self.status_message = format!("Added {} annotation", kind.label());
+        self.status_message = format!("Added {label} annotation");
+    }
+
+    pub(crate) fn redact_all_search_matches(&mut self) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let Some(ref ocr) = self.ocr_result else {
+            return;
+        };
+        let mut to_add: Vec<(usize, [f32; 4])> = Vec::new();
+        for &(page_idx, block_idx) in &self.search_matches {
+            if let Some(p) = ocr.pages.iter().find(|p| p.page_index == page_idx) {
+                if let Some(b) = p.blocks.get(block_idx) {
+                    let pad = 0.004;
+                    to_add.push((
+                        page_idx,
+                        [
+                            (b.x - pad).clamp(0.0, 1.0),
+                            (b.y - pad).clamp(0.0, 1.0),
+                            (b.w + pad * 2.0).clamp(0.01, 1.0),
+                            (b.h + pad * 2.0).clamp(0.01, 1.0),
+                        ],
+                    ));
+                }
+            }
+        }
+        if to_add.is_empty() {
+            return;
+        }
+        self.session.record_undo_point();
+        let count = to_add.len();
+        for (page_idx, [x, y, w, h]) in to_add {
+            self.annotation_counter += 1;
+            let id = format!("redact_match_{}", self.annotation_counter);
+            if let Some(page) = self.session.pages_mut().get_mut(page_idx) {
+                page.transforms.annotations.push(PageAnnotation {
+                    id,
+                    kind: AnnotationKind::RedactBlack,
+                    x,
+                    y,
+                    w,
+                    h,
+                });
+            }
+        }
+        let _ = self.session.save_manifest();
+        self.status_message = format!("Added {count} black redaction box(es) for search matches");
+    }
+
+    pub(crate) fn auto_redact_pii(&mut self) {
+        let Some(ref ocr) = self.ocr_result else {
+            self.error_banner = Some("Run Docling OCR first to detect PII.".into());
+            return;
+        };
+        let hits = find_pii_blocks(ocr);
+        if hits.is_empty() {
+            self.status_message = "No emails, phone numbers, SSNs, or cards detected".to_string();
+            return;
+        }
+        let mut to_add: Vec<(usize, [f32; 4], &'static str)> = Vec::new();
+        for (page_idx, block_idx, kind) in hits {
+            if let Some(p) = ocr.pages.iter().find(|p| p.page_index == page_idx) {
+                if let Some(b) = p.blocks.get(block_idx) {
+                    let pad = 0.004;
+                    to_add.push((
+                        page_idx,
+                        [
+                            (b.x - pad).clamp(0.0, 1.0),
+                            (b.y - pad).clamp(0.0, 1.0),
+                            (b.w + pad * 2.0).clamp(0.01, 1.0),
+                            (b.h + pad * 2.0).clamp(0.01, 1.0),
+                        ],
+                        kind.label(),
+                    ));
+                }
+            }
+        }
+        if to_add.is_empty() {
+            return;
+        }
+        self.session.record_undo_point();
+        let count = to_add.len();
+        for (page_idx, [x, y, w, h], _) in to_add {
+            self.annotation_counter += 1;
+            let id = format!("pii_{}", self.annotation_counter);
+            if let Some(page) = self.session.pages_mut().get_mut(page_idx) {
+                page.transforms.annotations.push(PageAnnotation {
+                    id,
+                    kind: AnnotationKind::RedactBlack,
+                    x,
+                    y,
+                    w,
+                    h,
+                });
+            }
+        }
+        let _ = self.session.save_manifest();
+        self.status_message = format!("Auto-redacted {count} detected PII region(s) across pages");
+    }
+
+    pub(crate) fn save_signature_from_strokes(&mut self) -> bool {
+        if self.sig_strokes.is_empty() {
+            self.error_banner = Some("Draw a signature first or import a PNG.".into());
+            return false;
+        }
+        let rgba = rasterize_signature_strokes(&self.sig_strokes, 440, 150, self.sig_ink_color);
+        let dir = dirs::data_local_dir()
+            .map(|d| d.join("gnome-scanner"))
+            .unwrap_or_else(std::env::temp_dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.error_banner = Some(format!("Failed to prepare signature directory: {e}"));
+            return false;
+        }
+        let path = dir.join("signature.png");
+        if let Err(e) = DynamicImage::ImageRgba8(rgba).save(&path) {
+            self.error_banner = Some(format!("Failed to save signature PNG: {e}"));
+            return false;
+        }
+        self.saved_signature_path = Some(path.clone());
+        self.save_current_settings();
+        self.placing_stamp = Some(StampKind::Image { path });
+        self.crop_mode = false;
+        self.dewarp_mode = false;
+        self.book_split_mode = false;
+        self.compare_mode = false;
+        self.annotation_tool = AnnotationTool::None;
+        self.status_message = "Click on the page to place signature (Esc to cancel)".to_string();
+        true
+    }
+
+    pub(crate) fn import_signature_image_dialog(&mut self) -> bool {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import Signature Image (Transparent PNG recommended)")
+            .add_filter("Images", &["png", "webp", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return false;
+        };
+        let dir = dirs::data_local_dir()
+            .map(|d| d.join("gnome-scanner"))
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let saved = dir.join("signature_imported.png");
+        let dest = if std::fs::copy(&path, &saved).is_ok() {
+            saved
+        } else {
+            path
+        };
+        self.saved_signature_path = Some(dest.clone());
+        self.save_current_settings();
+        self.placing_stamp = Some(StampKind::Image { path: dest });
+        self.crop_mode = false;
+        self.dewarp_mode = false;
+        self.book_split_mode = false;
+        self.compare_mode = false;
+        self.annotation_tool = AnnotationTool::None;
+        self.status_message = "Click on the page to place imported signature".to_string();
+        true
+    }
+
+    pub(crate) fn place_stamp_on_page(
+        &mut self,
+        page_idx: usize,
+        norm_x: f32,
+        norm_y: f32,
+        kind: StampKind,
+    ) {
+        let (w, h) = match &kind {
+            StampKind::Image { .. } => (0.26f32, 0.09f32),
+            StampKind::Text { .. } => (0.24f32, 0.065f32),
+        };
+        self.session.record_undo_point();
+        self.stamp_counter += 1;
+        let id = format!("stamp_{}", self.stamp_counter);
+        let x = (norm_x - w * 0.5).clamp(0.0, (1.0 - w).max(0.0));
+        let y = (norm_y - h * 0.5).clamp(0.0, (1.0 - h).max(0.0));
+        if let Some(page) = self.session.pages_mut().get_mut(page_idx) {
+            page.transforms.stamps.push(PageStamp {
+                id: id.clone(),
+                kind,
+                x,
+                y,
+                w,
+                h,
+                opacity: 0.96,
+            });
+        }
+        self.selected_stamp_id = Some(id);
+        let _ = self.session.save_manifest();
+        self.invalidate_ocr();
+        self.status_message = "Placed stamp (drag to reposition, handle to resize)".to_string();
+    }
+
+    fn push_recent_session(&mut self, dir: &Path) {
+        self.recent_sessions.retain(|p| p != dir);
+        self.recent_sessions.insert(0, dir.to_path_buf());
+        self.recent_sessions.truncate(8);
+        self.save_current_settings();
+    }
+
+    pub(crate) fn save_session_dialog(&mut self) {
+        if self.session.is_empty() {
+            self.error_banner = Some("No pages in current session to save.".into());
+            return;
+        }
+        let stem = suggest_export_filename(Some(&self.pdf_title), "gscan");
+        let default_dir = if self.documents_folder.is_dir() {
+            self.documents_folder.clone()
+        } else {
+            self.last_export_dir
+                .clone()
+                .unwrap_or_else(default_documents_folder)
+        };
+        let Some(bundle_dir) = rfd::FileDialog::new()
+            .set_title("Save Work Session Bundle (.gscan folder)")
+            .set_directory(&default_dir)
+            .set_file_name(&stem)
+            .save_file()
+        else {
+            return;
+        };
+        match self
+            .session
+            .export_session_bundle(&bundle_dir, self.ocr_result.as_ref())
+        {
+            Ok(()) => {
+                self.push_recent_session(&bundle_dir);
+                self.last_saved_path = Some(bundle_dir.clone());
+                self.status_message = format!("Saved work session to {}", bundle_dir.display());
+                self.error_banner = None;
+            }
+            Err(e) => {
+                self.error_banner = Some(format!("Failed to save session: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn open_session_dialog(&mut self) {
+        let default_dir = self
+            .recent_sessions
+            .first()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.documents_folder.clone());
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Open Saved Work Session (.gscan folder)");
+        if default_dir.is_dir() {
+            dialog = dialog.set_directory(&default_dir);
+        }
+        if let Some(dir) = dialog.pick_folder() {
+            self.open_session_from_dir(dir);
+        }
+    }
+
+    pub(crate) fn open_session_from_dir(&mut self, dir: PathBuf) {
+        match DocumentSession::import_session_bundle(&dir) {
+            Ok((new_session, maybe_ocr)) => {
+                self.session = new_session;
+                self.clear_texture_caches();
+                self.selected_page = (!self.session.is_empty()).then_some(0);
+                self.selected_pages = self.selected_page.into_iter().collect();
+                self.selected_stamp_id = None;
+                self.duplex_front_count = None;
+                self.book_split_mode = false;
+                self.compare_mode = false;
+                self.crop_mode = false;
+                self.dewarp_mode = false;
+                self.annotation_tool = AnnotationTool::None;
+                self.ocr_result = maybe_ocr;
+                self.show_ocr_overlay = self.ocr_result.is_some();
+                self.ocr_json_pretty = self
+                    .ocr_result
+                    .as_ref()
+                    .and_then(|o| serde_json::to_string_pretty(&o.docling_json).ok())
+                    .unwrap_or_default();
+                self.push_recent_session(&dir);
+                self.last_saved_path = Some(dir.clone());
+                self.status_message = format!(
+                    "Loaded session ({} page(s)) from {}",
+                    self.session.len(),
+                    dir.display()
+                );
+                self.error_banner = None;
+            }
+            Err(e) => {
+                self.error_banner = Some(format!("Failed to open session: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn open_path_in_desktop(path: &Path) {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
 
     pub(crate) fn build_pdf_export_options(&self) -> PdfExportOptions {
@@ -2019,6 +2765,140 @@ impl ScannerApp {
         }
     }
 
+    pub(crate) fn save_current_to_images_folder(
+        &mut self,
+        ctx: &egui::Context,
+        page_indices: Option<Vec<usize>>,
+    ) {
+        if self.session.is_empty() {
+            self.error_banner = Some("No pages to save.".into());
+            return;
+        }
+        let dir = self.images_folder.clone();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.error_banner = Some(format!(
+                "Failed to create images folder '{}': {e}",
+                dir.display()
+            ));
+            return;
+        }
+
+        let indices: Vec<usize> = page_indices
+            .unwrap_or_else(|| vec![self.selected_page.unwrap_or(0).min(self.session.len() - 1)]);
+        let mut rendered = Vec::with_capacity(indices.len());
+        for idx in indices {
+            if idx >= self.session.len() {
+                continue;
+            }
+            match self.session.render_page(idx) {
+                Ok(img) => rendered.push(img),
+                Err(e) => {
+                    self.error_banner = Some(format!("Failed to render page {}: {e}", idx + 1));
+                    return;
+                }
+            }
+        }
+        if rendered.is_empty() {
+            return;
+        }
+
+        let fmt = self.image_format;
+        let quality = self.image_quality;
+        let base_hint = if self.pdf_title.trim().is_empty() || self.pdf_title == "Scanned Document"
+        {
+            "scanned-image".to_string()
+        } else {
+            self.pdf_title.clone()
+        };
+
+        self.is_exporting = true;
+        self.status_message = format!("Saving image(s) to {}...", dir.display());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut saved_paths = Vec::with_capacity(rendered.len());
+            let mut err_msg = None;
+            for img in rendered {
+                let candidate_name = suggest_export_filename(Some(&base_hint), fmt.extension());
+                let dest = unique_path_in_dir(&dir, &candidate_name);
+                if let Err(e) = export_image(&img, &dest, fmt, quality) {
+                    err_msg = Some(e.to_string());
+                    break;
+                }
+                saved_paths.push(dest);
+            }
+            let saved_paths_clone = saved_paths.clone();
+            let res = match err_msg {
+                Some(err) => Err(err),
+                None if saved_paths.len() == 1 => {
+                    Ok(format!("Saved image to {}", saved_paths[0].display()))
+                }
+                None => Ok(format!(
+                    "Saved {} images to {}",
+                    saved_paths.len(),
+                    dir.display()
+                )),
+            };
+            let saved_path = if res.is_ok() {
+                if saved_paths_clone.len() == 1 {
+                    saved_paths_clone.into_iter().next()
+                } else {
+                    Some(dir)
+                }
+            } else {
+                None
+            };
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn save_current_to_documents_folder(&mut self, ctx: &egui::Context) {
+        if self.session.is_empty() {
+            self.error_banner = Some("No pages to save.".into());
+            return;
+        }
+        let dir = self.documents_folder.clone();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.error_banner = Some(format!(
+                "Failed to create documents folder '{}': {e}",
+                dir.display()
+            ));
+            return;
+        }
+        let Some(rendered) = self.render_all_or_report() else {
+            return;
+        };
+
+        let opts = self.build_pdf_export_options();
+        let ocr_clone = self.ocr_result.clone();
+        let filename = suggest_export_filename(Some(&self.pdf_title), "pdf");
+        let dest = unique_path_in_dir(&dir, &filename);
+
+        self.is_exporting = true;
+        self.status_message = format!("Saving document to {}...", dest.display());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dest_clone = dest.clone();
+            let res = match ocr_clone {
+                Some(ref ocr) => export_searchable_pdf(&rendered, ocr, &dest, &opts),
+                None => export_pdf(&rendered, &dest, &opts),
+            }
+            .map(|_| format!("Saved document to {}", dest.display()))
+            .map_err(|e| e.to_string());
+            let saved_path = res.is_ok().then_some(dest_clone);
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     pub(crate) fn export_split_pdfs_dialog(&mut self, ctx: &egui::Context) {
         if self.session.is_empty() {
             return;
@@ -2041,7 +2921,12 @@ impl ScannerApp {
         }
 
         let mut dialog = rfd::FileDialog::new().set_title("Choose Folder for Split PDFs");
-        if let Some(ref dir) = self.last_export_dir {
+        let default_dir = if self.documents_folder.is_dir() {
+            Some(self.documents_folder.clone())
+        } else {
+            self.last_export_dir.clone()
+        };
+        if let Some(ref dir) = default_dir {
             if dir.is_dir() {
                 dialog = dialog.set_directory(dir);
             }
@@ -2117,7 +3002,11 @@ impl ScannerApp {
                     dir.display()
                 )),
             };
-            let _ = tx.send(WorkerEvent::ExportFinished(msg));
+            let saved_path = msg.is_ok().then_some(dir);
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: msg,
+                saved_path,
+            });
             ctx.request_repaint();
         });
     }
@@ -2157,7 +3046,10 @@ impl ScannerApp {
                 ))
             })()
             .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path: None,
+            });
             ctx.request_repaint();
         });
     }
@@ -2193,7 +3085,10 @@ impl ScannerApp {
                 Ok(format!("Opened email draft with {}", pdf_path.display()))
             })()
             .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path: None,
+            });
             ctx.request_repaint();
         });
     }
@@ -2221,6 +3116,7 @@ impl ScannerApp {
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
+            let mut saved_dest = None;
             let res = (|| -> scanner_core::Result<String> {
                 let tmp = tempfile::tempdir()?;
                 let tmp_pdf = tmp.path().join("watch_out.pdf");
@@ -2229,13 +3125,15 @@ impl ScannerApp {
                     None => export_pdf(&rendered, &tmp_pdf, &opts)?,
                 }
                 let final_path = export_to_watch_folder(&tmp_pdf, &watch_dir, &filename)?;
-                Ok(format!(
-                    "Sent PDF to watch folder: {}",
-                    final_path.display()
-                ))
+                let msg = format!("Sent PDF to watch folder: {}", final_path.display());
+                saved_dest = Some(final_path);
+                Ok(msg)
             })()
             .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path: saved_dest,
+            });
             ctx.request_repaint();
         });
     }
@@ -2277,7 +3175,10 @@ impl ScannerApp {
                 upload_to_paperless_ngx(&tmp_pdf, &url, &token, title.as_deref(), &tags)
             })()
             .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::ExportFinished(res));
+            let _ = tx.send(WorkerEvent::ExportFinished {
+                result: res,
+                saved_path: None,
+            });
             ctx.request_repaint();
         });
     }
@@ -2301,6 +3202,30 @@ impl ScannerApp {
                         }
                     }
                 }
+                WorkerEvent::CachedDevicesChecked {
+                    online_devices,
+                    capabilities,
+                } => {
+                    self.is_probing_capabilities = false;
+                    self.probing_started_at = None;
+                    if let (false, Some((resolved_name, caps))) =
+                        (online_devices.is_empty(), capabilities)
+                    {
+                        self.all_devices = online_devices;
+                        self.preferred_device_name = Some(resolved_name);
+                        self.apply_device_list(ctx, false);
+                        self.apply_loaded_capabilities(caps);
+                    } else {
+                        self.all_devices.clear();
+                        self.devices.clear();
+                        self.selected_device_idx = None;
+                        if !self.is_busy() {
+                            self.status_message =
+                                "Cached scanner(s) offline — searching for scanners...".to_string();
+                        }
+                        self.refresh_devices(ctx);
+                    }
+                }
                 WorkerEvent::CapabilitiesLoaded {
                     device,
                     auto_discover_on_fail,
@@ -2312,33 +3237,7 @@ impl ScannerApp {
                         self.probing_started_at = None;
                         match result {
                             Ok(caps) => {
-                                if !caps.sources.contains(&self.selected_source) {
-                                    self.selected_source = caps
-                                        .flatbed_source_name
-                                        .clone()
-                                        .or_else(|| caps.sources.first().cloned())
-                                        .unwrap_or_else(|| "Flatbed".to_string());
-                                }
-                                if !caps.modes.contains(&self.selected_mode) {
-                                    self.selected_mode = caps
-                                        .modes
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| "Color".to_string());
-                                }
-                                if !caps.resolutions.contains(&self.selected_dpi) {
-                                    self.selected_dpi = if caps.resolutions.contains(&300) {
-                                        300
-                                    } else {
-                                        *caps.resolutions.first().unwrap_or(&300)
-                                    };
-                                }
-                                self.capabilities = caps;
-                                if !self.is_busy() {
-                                    self.status_message =
-                                        format!("Ready — {}", self.capabilities.summary());
-                                }
-                                self.save_current_settings();
+                                self.apply_loaded_capabilities(caps);
                             }
                             Err(err) => {
                                 if auto_discover_on_fail && !scanimage_missing {
@@ -2356,9 +3255,22 @@ impl ScannerApp {
                         }
                     }
                 }
-                WorkerEvent::ScanProgress { fraction, message } => {
+                WorkerEvent::ScanProgress {
+                    fraction,
+                    message,
+                    preview,
+                } => {
                     self.scan_progress = Some(fraction);
                     self.status_message = message;
+                    if let Some(img) = preview {
+                        let dims = [img.width(), img.height()];
+                        let tex = ctx.load_texture(
+                            "live_scan_preview",
+                            dynamic_to_color_image(&img),
+                            TextureOptions::LINEAR,
+                        );
+                        self.live_scan_preview = Some((tex, dims));
+                    }
                 }
                 WorkerEvent::PageScanned {
                     path,
@@ -2368,9 +3280,17 @@ impl ScannerApp {
                     auto_crop,
                     filter,
                     enter_crop_mode,
+                    decoded_image,
                 } => {
                     self.scan_progress = None;
+                    self.live_scan_preview = None;
                     if let Ok(idx) = self.session.add_page_from_file(path, dpi, label) {
+                        if let Some(raw_img) = decoded_image {
+                            let id = self.session.pages()[idx].id.clone();
+                            let (prev, draft, thumb) = build_page_proxies(raw_img);
+                            self.thumb_source_cache.insert(id.clone(), thumb);
+                            self.preview_source_cache = Some((id, prev, draft));
+                        }
                         if let Some(f) = filter {
                             if let Some(p) = self.session.pages_mut().get_mut(idx) {
                                 p.transforms.filter = f;
@@ -2383,10 +3303,12 @@ impl ScannerApp {
                             self.auto_crop_page(idx);
                         }
                         let _ = self.session.save_manifest();
-                        self.selected_page = Some(idx);
+                        self.select_single_page(idx);
                         if enter_crop_mode {
                             self.crop_mode = true;
                             self.dewarp_mode = false;
+                            self.book_split_mode = false;
+                            self.compare_mode = false;
                             self.annotation_tool = AnnotationTool::None;
                         }
                         self.invalidate_ocr();
@@ -2397,10 +3319,31 @@ impl ScannerApp {
                         };
                     }
                 }
+                WorkerEvent::PageDecoded {
+                    page_id,
+                    preview,
+                    draft,
+                    thumb,
+                } => {
+                    self.pending_decodes.remove(&page_id);
+                    self.thumb_source_cache.insert(page_id.clone(), thumb);
+                    let is_selected = self
+                        .selected_page
+                        .and_then(|idx| self.session.pages().get(idx))
+                        .is_some_and(|p| p.id == page_id);
+                    if is_selected || self.preview_source_cache.is_none() {
+                        self.preview_source_cache = Some((page_id, preview, draft));
+                    }
+                }
+                WorkerEvent::PageDecodeFailed(page_id) => {
+                    self.pending_decodes.remove(&page_id);
+                    self.failed_decodes.insert(page_id);
+                }
                 WorkerEvent::ScanFinished(res) => {
                     self.is_scanning = false;
                     self.scan_started_at = None;
                     self.scan_progress = None;
+                    self.live_scan_preview = None;
                     self.progress_fraction = None;
                     self.cancel_flag = None;
                     match res {
@@ -2430,6 +3373,36 @@ impl ScannerApp {
                                 self.status_message =
                                     format!("Scan complete ({count} page(s) added)");
                             }
+
+                            if !self.last_scan_was_preview && count > 0 && !self.session.is_empty()
+                            {
+                                match self.active_scan_intent {
+                                    ScanIntent::Image => {
+                                        self.show_inspector = true;
+                                        self.inspector_tab = InspectorTab::Enhance;
+                                        if self.auto_save_scans {
+                                            let start_idx =
+                                                self.scan_start_page_count.min(self.session.len());
+                                            let indices: Vec<usize> =
+                                                (start_idx..self.session.len()).collect();
+                                            if !indices.is_empty() {
+                                                self.save_current_to_images_folder(
+                                                    ctx,
+                                                    Some(indices),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    ScanIntent::Document => {
+                                        self.show_inspector = true;
+                                        self.inspector_tab = InspectorTab::Ocr;
+                                        if self.auto_save_scans {
+                                            self.save_current_to_documents_folder(ctx);
+                                        }
+                                    }
+                                }
+                            }
+                            self.last_scan_was_preview = false;
                         }
                         Err(err) if err == "Cancelled" => {
                             self.status_message = "Scan cancelled".to_string();
@@ -2517,11 +3490,14 @@ impl ScannerApp {
                         }
                     }
                 }
-                WorkerEvent::ExportFinished(res) => {
+                WorkerEvent::ExportFinished { result, saved_path } => {
                     self.is_exporting = false;
-                    match res {
+                    match result {
                         Ok(msg) => {
                             self.status_message = msg;
+                            if let Some(path) = saved_path {
+                                self.last_saved_path = Some(path);
+                            }
                             self.error_banner = None;
                         }
                         Err(err) => {
@@ -2583,7 +3559,22 @@ impl ScannerApp {
             || self.is_dragging_slider
     }
 
-    fn ensure_preview_sources(
+    fn request_background_decode(
+        &mut self,
+        ctx: &egui::Context,
+        page_id: &str,
+        source_path: &Path,
+    ) {
+        if self.pending_decodes.contains(page_id) || self.failed_decodes.contains(page_id) {
+            return;
+        }
+        self.pending_decodes.insert(page_id.to_string());
+        let _ = self
+            .decode_tx
+            .send((page_id.to_string(), source_path.to_path_buf(), ctx.clone()));
+    }
+
+    fn load_preview_sources_sync(
         &mut self,
         page_id: &str,
         source_path: &Path,
@@ -2594,41 +3585,45 @@ impl ScannerApp {
             .is_some_and(|(id, _, _)| id == page_id);
         if !hit {
             let raw = open_image(source_path).ok()?;
-            let (w, h) = raw.dimensions();
-            let preview_proxy = if w > PREVIEW_MAX_DIM || h > PREVIEW_MAX_DIM {
-                raw.resize(PREVIEW_MAX_DIM, PREVIEW_MAX_DIM, FilterType::Triangle)
-            } else {
-                raw
-            };
-            let draft_proxy = resize_proxy_if_needed(&preview_proxy, DRAFT_MAX_DIM);
-            if !self.thumb_source_cache.contains_key(page_id) {
-                let thumb_proxy = resize_proxy_if_needed(&draft_proxy, THUMB_PROXY_MAX_DIM);
-                self.thumb_source_cache
-                    .insert(page_id.to_string(), thumb_proxy);
-            }
+            let (preview_proxy, draft_proxy, thumb_proxy) = build_page_proxies(raw);
+            self.thumb_source_cache
+                .entry(page_id.to_string())
+                .or_insert(thumb_proxy);
             self.preview_source_cache = Some((page_id.to_string(), preview_proxy, draft_proxy));
         }
         let (_, ref preview_proxy, ref draft_proxy) = self.preview_source_cache.as_ref()?;
         Some((preview_proxy, draft_proxy))
     }
 
-    fn ensure_thumb_source(&mut self, page_id: &str, source_path: &Path) -> Option<&DynamicImage> {
-        if !self.thumb_source_cache.contains_key(page_id) {
-            let thumb_proxy = if let Some((id, _, draft_proxy)) = &self.preview_source_cache {
-                if id == page_id {
-                    resize_proxy_if_needed(draft_proxy, THUMB_PROXY_MAX_DIM)
-                } else {
-                    let raw = open_image(source_path).ok()?;
-                    resize_proxy_if_needed(&raw, THUMB_PROXY_MAX_DIM)
-                }
-            } else {
-                let raw = open_image(source_path).ok()?;
-                resize_proxy_if_needed(&raw, THUMB_PROXY_MAX_DIM)
-            };
-            self.thumb_source_cache
-                .insert(page_id.to_string(), thumb_proxy);
+    pub(crate) fn ensure_raw_texture(
+        &mut self,
+        ctx: &egui::Context,
+        page_idx: usize,
+    ) -> Option<(TextureHandle, [u32; 2])> {
+        let page = self.session.pages().get(page_idx)?.clone();
+        if let Some((ref cached_id, ref handle, dims)) = self.raw_preview_cache {
+            if cached_id == &page.id {
+                return Some((handle.clone(), dims));
+            }
         }
-        self.thumb_source_cache.get(page_id)
+        let hit = self
+            .preview_source_cache
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &page.id);
+        if !hit {
+            self.request_background_decode(ctx, &page.id, &page.source_path);
+            return None;
+        }
+        let (_, ref preview_proxy, _) = self.preview_source_cache.as_ref()?;
+        let (w, h) = preview_proxy.dimensions();
+        let dims = [w.max(1), h.max(1)];
+        let handle = ctx.load_texture(
+            format!("raw_{}", page.id),
+            dynamic_to_color_image(preview_proxy),
+            TextureOptions::LINEAR,
+        );
+        self.raw_preview_cache = Some((page.id, handle.clone(), dims));
+        Some((handle, dims))
     }
 
     pub(crate) fn ensure_preview_texture(
@@ -2649,9 +3644,17 @@ impl ScannerApp {
             }
         }
 
+        let hit = self
+            .preview_source_cache
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &page.id);
+        if !hit {
+            self.request_background_decode(ctx, &page.id, &page.source_path);
+            return None;
+        }
+
         let (stable_dims, rendered) = {
-            let (preview_proxy, draft_proxy) =
-                self.ensure_preview_sources(&page.id, &page.source_path)?;
+            let (_, ref preview_proxy, ref draft_proxy) = self.preview_source_cache.as_ref()?;
             let stable_dims = proxy_output_dimensions(preview_proxy, &page.transforms, true);
             let src = if want_draft {
                 draft_proxy
@@ -2699,9 +3702,17 @@ impl ScannerApp {
             }
         }
 
+        let hit = self
+            .preview_source_cache
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &page.id);
+        if !hit {
+            self.request_background_decode(ctx, &page.id, &page.source_path);
+            return None;
+        }
+
         let (stable_dims, rendered) = {
-            let (preview_proxy, draft_proxy) =
-                self.ensure_preview_sources(&page.id, &page.source_path)?;
+            let (_, ref preview_proxy, ref draft_proxy) = self.preview_source_cache.as_ref()?;
             let stable_dims = proxy_output_dimensions(preview_proxy, &uncropped_t, false);
             let src = if want_draft {
                 draft_proxy
@@ -2739,11 +3750,12 @@ impl ScannerApp {
             }
         }
 
-        let thumb = {
-            let thumb_src = self.ensure_thumb_source(&page.id, &page.source_path)?;
-            let rendered = scanner_core::apply_transforms(thumb_src, &page.transforms);
-            generate_thumbnail(&rendered, 140)
+        let Some(thumb_src) = self.thumb_source_cache.get(&page.id) else {
+            self.request_background_decode(ctx, &page.id, &page.source_path);
+            return None;
         };
+        let rendered = scanner_core::apply_transforms(thumb_src, &page.transforms);
+        let thumb = generate_thumbnail(&rendered, 140);
         let color_img = dynamic_to_color_image(&thumb);
         let handle = ctx.load_texture(
             format!("thumb_{}", page.id),
@@ -2758,6 +3770,8 @@ impl ScannerApp {
     pub(crate) fn remove_thumb_from_cache(&mut self, id: &str) {
         self.thumb_cache.remove(id);
         self.thumb_source_cache.remove(id);
+        self.pending_decodes.remove(id);
+        self.failed_decodes.remove(id);
         if self
             .preview_source_cache
             .as_ref()
@@ -2765,14 +3779,24 @@ impl ScannerApp {
         {
             self.preview_source_cache = None;
         }
+        if self
+            .raw_preview_cache
+            .as_ref()
+            .is_some_and(|(cid, _, _)| cid == id)
+        {
+            self.raw_preview_cache = None;
+        }
     }
 
     pub(crate) fn clear_texture_caches(&mut self) {
         self.preview_source_cache = None;
         self.thumb_source_cache.clear();
+        self.raw_preview_cache = None;
         self.preview_cache = None;
         self.uncropped_cache = None;
         self.thumb_cache.clear();
+        self.pending_decodes.clear();
+        self.failed_decodes.clear();
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
@@ -2810,7 +3834,10 @@ impl ScannerApp {
         } else if ctrl_o && !self.is_busy() {
             self.import_files_dialog();
         } else if ctrl_s && !self.session.is_empty() && !self.is_busy() {
-            self.export_pdf_dialog(ctx, self.ocr_result.is_some());
+            match self.active_scan_intent {
+                ScanIntent::Image => self.export_images_dialog(ctx),
+                ScanIntent::Document => self.export_pdf_dialog(ctx, self.ocr_result.is_some()),
+            }
         } else if ctrl_f && self.ocr_result.is_some() {
             self.show_search_bar = !self.show_search_bar;
             if self.show_search_bar {
@@ -2825,41 +3852,64 @@ impl ScannerApp {
                 self.perform_undo();
             }
         } else if ctrl_plus {
-            self.fit_to_view = false;
-            self.zoom = (self.zoom * 1.2).min(4.0);
+            self.zoom_mode = ZoomMode::Manual;
+            self.zoom = (self.zoom * 1.2).min(5.0);
         } else if ctrl_minus {
-            self.fit_to_view = false;
-            self.zoom = (self.zoom / 1.2).max(0.2);
+            self.zoom_mode = ZoomMode::Manual;
+            self.zoom = (self.zoom / 1.2).max(0.15);
         } else if ctrl_zero {
-            self.fit_to_view = true;
+            self.zoom_mode = ZoomMode::FitPage;
         }
 
         if wants_text || self.is_busy() {
             return;
         }
 
-        let (rot_ccw, rot_cw, backspace_key, delete_key, esc_key) = ctx.input(|i| {
+        let (rot_ccw, rot_cw, backspace_key, delete_key, esc_key, help_key) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::OpenBracket),
                 i.key_pressed(egui::Key::CloseBracket),
                 i.key_pressed(egui::Key::Backspace),
                 i.key_pressed(egui::Key::Delete),
                 i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::F1) || i.key_pressed(egui::Key::Questionmark),
             )
         });
+
+        if help_key {
+            self.show_shortcuts_dialog = !self.show_shortcuts_dialog;
+            return;
+        }
 
         if esc_key {
             self.selected_ocr_block = None;
             self.dragging_ocr_block = None;
+            self.selected_stamp_id = None;
+            self.placing_stamp = None;
             self.crop_mode = false;
             self.dewarp_mode = false;
+            self.book_split_mode = false;
+            self.compare_mode = false;
             self.annotation_tool = AnnotationTool::None;
             self.drawing_annotation = None;
             self.show_search_bar = false;
+            self.show_shortcuts_dialog = false;
             return;
         }
 
         if let Some(page_idx) = self.selected_page {
+            if delete_key || backspace_key {
+                if let Some(ref stamp_id) = self.selected_stamp_id.clone() {
+                    self.session.record_undo_point();
+                    if let Some(p) = self.session.pages_mut().get_mut(page_idx) {
+                        p.transforms.stamps.retain(|s| &s.id != stamp_id);
+                    }
+                    self.selected_stamp_id = None;
+                    let _ = self.session.save_manifest();
+                    self.invalidate_ocr();
+                    return;
+                }
+            }
             if self.show_ocr_overlay {
                 if let Some(block_idx) = self.selected_ocr_block {
                     if backspace_key {
@@ -2890,12 +3940,9 @@ impl ScannerApp {
                 if let Some(removed) = self.session.remove_page(page_idx) {
                     self.remove_thumb_from_cache(&removed.id);
                 }
+                self.selected_pages.clear();
+                self.sync_selected_page_after_history();
                 self.invalidate_ocr();
-                if self.session.is_empty() {
-                    self.selected_page = None;
-                } else {
-                    self.selected_page = Some(page_idx.min(self.session.len() - 1));
-                }
             }
         }
     }
@@ -3001,9 +4048,11 @@ impl ScannerApp {
                             ui.selectable_value(&mut newly_selected, Some(idx), dev.display_name());
                         }
                     });
-                combo_resp
-                    .response
-                    .on_hover_text(format!("Capabilities: {}", self.capabilities.summary()));
+                combo_resp.response.on_hover_text(format!(
+                    "Backend: {}\nCapabilities: {}",
+                    active_scanner_backend(),
+                    self.capabilities.summary()
+                ));
                 if newly_selected != self.selected_device_idx {
                     self.selected_device_idx = newly_selected;
                     self.preferred_device_name = newly_selected
@@ -3014,8 +4063,8 @@ impl ScannerApp {
                 }
 
                 if ui
-                    .add_enabled(!self.is_discovering, egui::Button::new("Refresh"))
-                    .on_hover_text("Rescan SANE devices")
+                    .add_enabled(!self.is_discovering, egui::Button::new("↻"))
+                    .on_hover_text("Refresh SANE scanners")
                     .clicked()
                 {
                     self.refresh_devices(ctx);
@@ -3024,27 +4073,49 @@ impl ScannerApp {
                     ui.spinner();
                 }
 
-                if ui
-                    .checkbox(&mut self.include_video_devices, "Webcams")
-                    .on_hover_text("Include v4l video capture devices")
-                    .changed()
-                {
-                    self.save_current_settings();
-                    self.refresh_devices(ctx);
-                }
-
-                if ui
-                    .checkbox(&mut self.show_all_backends, "All drivers")
-                    .on_hover_text(
-                        "Show all SANE driver backends separately (airscan, escl, hpaio, etc.)",
-                    )
-                    .changed()
-                {
-                    self.save_current_settings();
-                    if !self.all_devices.is_empty() {
-                        self.apply_device_list(ctx, true);
+                ui.menu_button("Options ▾", |ui| {
+                    if ui
+                        .checkbox(&mut self.include_video_devices, "Include Webcams (v4l)")
+                        .changed()
+                    {
+                        self.save_current_settings();
+                        self.refresh_devices(ctx);
+                        ui.close_menu();
                     }
-                }
+                    if ui
+                        .checkbox(
+                            &mut self.show_all_backends,
+                            "Show All Driver Backends (airscan, escl, hpaio)",
+                        )
+                        .changed()
+                    {
+                        self.save_current_settings();
+                        if !self.all_devices.is_empty() {
+                            self.apply_device_list(ctx, true);
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!self.is_discovering, egui::Button::new("Search Scanners"))
+                        .clicked()
+                    {
+                        self.refresh_devices(ctx);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.is_probing_capabilities && self.selected_device_idx.is_some(),
+                            egui::Button::new("Re-probe Capabilities"),
+                        )
+                        .clicked()
+                    {
+                        self.probe_selected_device(ctx, false);
+                        ui.close_menu();
+                    }
+                })
+                .response
+                .on_hover_text("Scanner driver & discovery options");
 
                 ui.separator();
 
@@ -3108,32 +4179,59 @@ impl ScannerApp {
                         self.cancel_active_operation();
                     }
                 } else {
-                    let scan_label = if self.is_adf_selected() {
-                        "Scan ADF"
-                    } else {
-                        "Scan Page"
-                    };
-                    let scan_btn = egui::Button::new(
-                        egui::RichText::new(scan_label).color(egui::Color32::WHITE),
-                    )
-                    .fill(accent_color(self.dark_mode));
+                    let can_scan = !self.is_busy() && self.selected_device_idx.is_some();
+                    let is_img_mode = self.active_scan_intent == ScanIntent::Image;
+                    let is_doc_mode = self.active_scan_intent == ScanIntent::Document;
 
+                    let img_label = if self.is_adf_selected() {
+                        "Scan Images (ADF)"
+                    } else {
+                        "Scan Image"
+                    };
+                    let mut img_btn = egui::Button::new(if is_img_mode {
+                        egui::RichText::new(img_label).color(egui::Color32::WHITE)
+                    } else {
+                        egui::RichText::new(img_label)
+                    });
+                    if is_img_mode {
+                        img_btn = img_btn.fill(accent_color(self.dark_mode));
+                    }
                     if ui
-                        .add_enabled(
-                            !self.is_busy() && self.selected_device_idx.is_some(),
-                            scan_btn,
+                        .add_enabled(can_scan, img_btn)
+                        .on_hover_text(
+                            "Scan image, open crop & editing tools, and save to Images folder",
                         )
-                        .on_hover_text("Ctrl+Enter")
                         .clicked()
                     {
-                        self.start_scan(ctx);
+                        self.start_scan_image(ctx);
                     }
+
+                    let doc_label = if self.is_adf_selected() {
+                        "Scan Document (ADF)"
+                    } else {
+                        "Scan Document"
+                    };
+                    let mut doc_btn = egui::Button::new(if is_doc_mode {
+                        egui::RichText::new(doc_label).color(egui::Color32::WHITE)
+                    } else {
+                        egui::RichText::new(doc_label)
+                    });
+                    if is_doc_mode {
+                        doc_btn = doc_btn.fill(accent_color(self.dark_mode));
+                    }
+                    if ui
+                        .add_enabled(can_scan, doc_btn)
+                        .on_hover_text(
+                            "Scan document, open Docling OCR tab, and save to Documents folder",
+                        )
+                        .clicked()
+                    {
+                        self.start_scan_document(ctx);
+                    }
+
                     if !self.is_adf_selected()
                         && ui
-                            .add_enabled(
-                                !self.is_busy() && self.selected_device_idx.is_some(),
-                                egui::Button::new("Preview"),
-                            )
+                            .add_enabled(can_scan, egui::Button::new("Preview"))
                             .on_hover_text("Fast 75 DPI flatbed preview scan to select a region")
                             .clicked()
                     {
@@ -3147,6 +4245,73 @@ impl ScannerApp {
                     .clicked()
                 {
                     self.import_files_dialog();
+                }
+
+                let mut open_recent: Option<PathBuf> = None;
+                let mut save_sess = false;
+                let mut open_sess = false;
+                let mut new_sess = false;
+                ui.menu_button("Session ▾", |ui| {
+                    if ui
+                        .add_enabled(!self.is_busy(), egui::Button::new("New Session"))
+                        .clicked()
+                    {
+                        new_sess = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.session.is_empty() && !self.is_busy(),
+                            egui::Button::new("Save Work Session..."),
+                        )
+                        .clicked()
+                    {
+                        save_sess = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(!self.is_busy(), egui::Button::new("Open Session..."))
+                        .clicked()
+                    {
+                        open_sess = true;
+                        ui.close_menu();
+                    }
+                    if !self.recent_sessions.is_empty() {
+                        ui.separator();
+                        ui.small("Recent Sessions:");
+                        for path in &self.recent_sessions {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Session");
+                            if ui
+                                .button(name)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                open_recent = Some(path.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Save, reopen, or start a new scanning session");
+                if new_sess {
+                    self.session.clear();
+                    self.selected_page = None;
+                    self.selected_pages.clear();
+                    self.selected_stamp_id = None;
+                    self.duplex_front_count = None;
+                    self.invalidate_ocr();
+                    self.clear_texture_caches();
+                    self.status_message = "Started new empty session".to_string();
+                } else if save_sess {
+                    self.save_session_dialog();
+                } else if open_sess {
+                    self.open_session_dialog();
+                } else if let Some(dir) = open_recent {
+                    self.open_session_from_dir(dir);
                 }
 
                 if ui
@@ -3171,6 +4336,13 @@ impl ScannerApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("?")
+                        .on_hover_text("Keyboard Shortcuts (? / F1)")
+                        .clicked()
+                    {
+                        self.show_shortcuts_dialog = !self.show_shortcuts_dialog;
+                    }
                     let theme_label = if self.dark_mode { "Light" } else { "Dark" };
                     if ui
                         .button(theme_label)
@@ -3192,6 +4364,13 @@ impl ScannerApp {
                         .clicked()
                     {
                         self.show_inspector = !self.show_inspector;
+                    }
+                    if ui
+                        .button("Settings")
+                        .on_hover_text("Configure default Images and Documents save folders")
+                        .clicked()
+                    {
+                        self.show_settings_dialog = true;
                     }
                     let available_ver = self
                         .update_check
@@ -3307,6 +4486,34 @@ impl ScannerApp {
                     ui.spinner();
                 }
                 ui.label(&self.status_message);
+
+                if !self.is_busy() {
+                    if let Some(saved_path) = self.last_saved_path.clone() {
+                        if saved_path.is_file()
+                            && ui
+                                .small_button("Open File")
+                                .on_hover_text(saved_path.display().to_string())
+                                .clicked()
+                        {
+                            Self::open_path_in_desktop(&saved_path);
+                        }
+                        let folder = if saved_path.is_dir() {
+                            Some(saved_path.as_path())
+                        } else {
+                            saved_path.parent()
+                        };
+                        if let Some(dir) = folder {
+                            if dir.is_dir()
+                                && ui
+                                    .small_button("Show in Folder")
+                                    .on_hover_text(dir.display().to_string())
+                                    .clicked()
+                            {
+                                Self::open_path_in_desktop(dir);
+                            }
+                        }
+                    }
+                }
 
                 if self.is_scanning {
                     let frac = self.scan_progress.unwrap_or_else(|| {
@@ -3645,6 +4852,21 @@ impl eframe::App for ScannerApp {
             ctx.request_repaint();
         }
     }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        shutdown_warm_ocr_worker();
+    }
+}
+
+fn build_page_proxies(raw: DynamicImage) -> (DynamicImage, DynamicImage, DynamicImage) {
+    let (w, h) = raw.dimensions();
+    let preview_proxy = if w > PREVIEW_MAX_DIM || h > PREVIEW_MAX_DIM {
+        raw.resize(PREVIEW_MAX_DIM, PREVIEW_MAX_DIM, FilterType::Triangle)
+    } else {
+        raw
+    };
+    let draft_proxy = resize_proxy_if_needed(&preview_proxy, DRAFT_MAX_DIM);
+    let thumb_proxy = resize_proxy_if_needed(&draft_proxy, THUMB_PROXY_MAX_DIM);
+    (preview_proxy, draft_proxy, thumb_proxy)
 }
 
 fn resize_proxy_if_needed(img: &DynamicImage, max_dim: u32) -> DynamicImage {

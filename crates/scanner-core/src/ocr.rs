@@ -2,9 +2,9 @@ use crate::error::{Result, ScannerError};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// OCR backend selectable in Docling.
@@ -209,6 +209,7 @@ pub struct WorkerCommand {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum WorkerStreamEvent {
+    Ready,
     Progress {
         current: usize,
         total: usize,
@@ -220,6 +221,261 @@ enum WorkerStreamEvent {
     Error {
         message: String,
     },
+}
+
+struct WarmOcrWorker {
+    cmd_key: (PathBuf, Vec<String>, Option<String>),
+    child: Arc<Mutex<Child>>,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+static WARM_WORKER: Mutex<Option<WarmOcrWorker>> = Mutex::new(None);
+
+impl WarmOcrWorker {
+    fn spawn(cmd: &WorkerCommand) -> Result<Self> {
+        let mut proc = build_std_command(cmd);
+        proc.arg("--serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = proc.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ScannerError::OcrFailed("Missing warm OCR stdin pipe".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ScannerError::OcrFailed("Missing warm OCR stdout pipe".into()))?;
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut discard = String::new();
+                while reader.read_line(&mut discard).unwrap_or(0) > 0 {
+                    discard.clear();
+                }
+            });
+        }
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ScannerError::OcrFailed(
+                "Warm OCR worker exited before ready handshake".into(),
+            ));
+        }
+        match serde_json::from_str::<WorkerStreamEvent>(line.trim()) {
+            Ok(WorkerStreamEvent::Ready) => Ok(Self {
+                cmd_key: (
+                    cmd.program.clone(),
+                    cmd.base_args.clone(),
+                    cmd.pythonpath.clone(),
+                ),
+                child: Arc::new(Mutex::new(child)),
+                stdin,
+                stdout: reader,
+            }),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(ScannerError::OcrFailed(
+                    "Unexpected warm OCR handshake response".into(),
+                ))
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let _ = writeln!(self.stdin, "{{\"command\":\"shutdown\"}}");
+        let _ = self.stdin.flush();
+        if let Ok(mut guard) = self.child.lock() {
+            for _ in 0..8 {
+                if guard.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = guard.kill();
+            let _ = guard.wait();
+        }
+    }
+}
+
+/// Gracefully shuts down the background persistent Docling OCR worker if running.
+pub fn shutdown_warm_ocr_worker() {
+    if let Ok(mut slot) = WARM_WORKER.lock() {
+        if let Some(mut worker) = slot.take() {
+            worker.shutdown();
+        }
+    }
+}
+
+fn try_warm_ocr<F>(
+    cmd: &WorkerCommand,
+    image_paths: &[PathBuf],
+    options: &OcrRequestOptions,
+    cancel: &Option<Arc<AtomicBool>>,
+    on_progress: &mut F,
+) -> Option<Result<OcrResult>>
+where
+    F: FnMut(OcrProgress),
+{
+    let mut slot = match WARM_WORKER.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let desired_key = (
+        cmd.program.clone(),
+        cmd.base_args.clone(),
+        cmd.pythonpath.clone(),
+    );
+
+    if let Some(ref mut existing) = *slot {
+        let exited = existing
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.try_wait().ok().flatten())
+            .is_some();
+        if exited || existing.cmd_key != desired_key {
+            if let Some(mut old) = slot.take() {
+                old.shutdown();
+            }
+        }
+    }
+
+    if slot.is_none() {
+        match WarmOcrWorker::spawn(cmd) {
+            Ok(w) => *slot = Some(w),
+            Err(_) => return None,
+        }
+    }
+
+    let worker = slot.as_mut()?;
+    let langs = if options.languages.is_empty() {
+        vec!["en".to_string()]
+    } else {
+        options.languages.clone()
+    };
+    let req = serde_json::json!({
+        "images": image_paths,
+        "engine": options.engine.as_cli_arg(),
+        "languages": langs,
+        "force_full_page_ocr": options.force_full_page_ocr,
+        "confidence_threshold": options.confidence_threshold.clamp(0.05, 0.95),
+        "det_box_thresh": options.det_box_thresh.clamp(0.10, 0.90),
+        "ocr_scale": options.ocr_scale.clamp(1.5, 5.0),
+    });
+
+    if writeln!(worker.stdin, "{req}").is_err() || worker.stdin.flush().is_err() {
+        if let Some(mut old) = slot.take() {
+            old.shutdown();
+        }
+        return None;
+    }
+
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let cancel_watchdog = cancel.as_ref().map(|flag| {
+        let flag = Arc::clone(flag);
+        let done = Arc::clone(&done_flag);
+        let child_ref = Arc::clone(&worker.child);
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                if flag.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = child_ref.lock() {
+                        let _ = guard.kill();
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    });
+
+    let mut final_result: Option<OcrResult> = None;
+    let mut worker_error: Option<String> = None;
+    let mut broken_pipe = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match worker.stdout.read_line(&mut line) {
+            Ok(0) => {
+                broken_pipe = true;
+                break;
+            }
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<WorkerStreamEvent>(trimmed) {
+                    match event {
+                        WorkerStreamEvent::Ready => {}
+                        WorkerStreamEvent::Progress {
+                            current,
+                            total,
+                            message,
+                        } => on_progress(OcrProgress {
+                            current,
+                            total,
+                            message,
+                        }),
+                        WorkerStreamEvent::Result { data } => {
+                            final_result = Some(data);
+                            break;
+                        }
+                        WorkerStreamEvent::Error { message } => {
+                            worker_error = Some(message);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                broken_pipe = true;
+                break;
+            }
+        }
+    }
+
+    done_flag.store(true, Ordering::Relaxed);
+    if let Some(h) = cancel_watchdog {
+        let _ = h.join();
+    }
+
+    if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if let Some(old) = slot.take() {
+            if let Ok(mut c) = old.child.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        return Some(Err(ScannerError::Cancelled));
+    }
+
+    if broken_pipe {
+        if let Some(old) = slot.take() {
+            if let Ok(mut c) = old.child.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        return None;
+    }
+
+    if let Some(err_msg) = worker_error {
+        return Some(Err(ScannerError::OcrFailed(err_msg)));
+    }
+    final_result.map(|mut res| {
+        res.ensure_block_ids();
+        Ok(res)
+    })
 }
 
 fn find_in_path(binary: &str) -> Option<PathBuf> {
@@ -415,6 +671,11 @@ where
     }
 
     let cmd = resolve_worker_command()?;
+    if let Some(warm_outcome) = try_warm_ocr(&cmd, image_paths, options, &cancel, &mut on_progress)
+    {
+        return warm_outcome;
+    }
+
     let mut proc = build_std_command(&cmd);
     proc.arg("--json-lines")
         .arg("--engine")
@@ -502,6 +763,7 @@ where
         }
         if let Ok(event) = serde_json::from_str::<WorkerStreamEvent>(trimmed) {
             match event {
+                WorkerStreamEvent::Ready => {}
                 WorkerStreamEvent::Progress {
                     current,
                     total,
@@ -783,6 +1045,200 @@ pub fn export_tables_xlsx(ocr: &OcrResult, path: &Path) -> Result<usize> {
         }));
     }
     Ok(tables.len())
+}
+
+/// PII categories automatically detectable inside OCR text blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PiiKind {
+    Email,
+    Phone,
+    Ssn,
+    CardNumber,
+}
+
+impl PiiKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Email => "Email",
+            Self::Phone => "Phone",
+            Self::Ssn => "SSN",
+            Self::CardNumber => "Card",
+        }
+    }
+}
+
+fn contains_email(text: &str) -> bool {
+    for raw_tok in text.split_whitespace() {
+        let tok =
+            raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.');
+        let Some((local, domain)) = tok.split_once('@') else {
+            continue;
+        };
+        if local.is_empty()
+            || domain.contains('@')
+            || local.starts_with('.')
+            || local.ends_with('.')
+            || !local
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".+-_%".contains(c))
+        {
+            continue;
+        }
+        let Some((_, tld)) = domain.rsplit_once('.') else {
+            continue;
+        };
+        if domain.len() >= 4
+            && !domain.starts_with('.')
+            && tld.len() >= 2
+            && tld.chars().all(|c| c.is_ascii_alphabetic())
+            && domain
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_ssn(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 11 {
+        return false;
+    }
+    for i in 0..=b.len() - 11 {
+        let prev_ok = i == 0 || !b[i - 1].is_ascii_digit();
+        let next_ok = i + 11 == b.len() || !b[i + 11].is_ascii_digit();
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        let sep = b[i + 3];
+        if (sep == b'-' || sep == b' ')
+            && b[i + 6] == sep
+            && b[i..i + 3].iter().all(u8::is_ascii_digit)
+            && b[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+            && b[i + 7..i + 11].iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn luhn_valid(digits: &[u8]) -> bool {
+    if !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut val = u32::from(d);
+        if double {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+        double = !double;
+    }
+    sum % 10 == 0
+}
+
+fn contains_card_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut digits = Vec::new();
+            let mut j = i;
+            while j < bytes.len() {
+                if bytes[j].is_ascii_digit() {
+                    digits.push(bytes[j] - b'0');
+                    j += 1;
+                } else if (bytes[j] == b'-' || bytes[j] == b' ')
+                    && j + 1 < bytes.len()
+                    && bytes[j + 1].is_ascii_digit()
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits.len() >= 13 && luhn_valid(&digits) {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn contains_phone(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() || bytes[i] == b'(' || bytes[i] == b'+' {
+            let mut digit_count = 0usize;
+            let mut sep_count = 0usize;
+            let mut has_dash_dot_or_paren = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if c.is_ascii_digit() {
+                    digit_count += 1;
+                    j += 1;
+                } else if matches!(c, b'-' | b'.' | b'(' | b')' | b' ' | b'+') {
+                    if c != b'+' {
+                        sep_count += 1;
+                    }
+                    if matches!(c, b'-' | b'.' | b'(' | b')') {
+                        has_dash_dot_or_paren = true;
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if (10..=13).contains(&digit_count) && sep_count >= 2 && has_dash_dot_or_paren {
+                return true;
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Inspects a text snippet for sensitive personal identifiers (SSN, payment card, email, phone).
+pub fn detect_pii_in_text(text: &str) -> Option<PiiKind> {
+    if contains_ssn(text) {
+        Some(PiiKind::Ssn)
+    } else if contains_card_number(text) {
+        Some(PiiKind::CardNumber)
+    } else if contains_email(text) {
+        Some(PiiKind::Email)
+    } else if contains_phone(text) {
+        Some(PiiKind::Phone)
+    } else {
+        None
+    }
+}
+
+/// Scans all OCR text blocks across all pages and returns `(page_index, block_index, kind)` matches.
+pub fn find_pii_blocks(ocr: &OcrResult) -> Vec<(usize, usize, PiiKind)> {
+    let mut hits = Vec::new();
+    for page in &ocr.pages {
+        for (bi, block) in page.blocks.iter().enumerate() {
+            if let Some(kind) = detect_pii_in_text(&block.text) {
+                hits.push((page.page_index, bi, kind));
+            }
+        }
+    }
+    hits
 }
 
 /// Smart metadata inferred heuristically from OCR text.
@@ -1093,5 +1549,23 @@ mod tests {
             meta.suggested_filename,
             "2026-11-08_acme-corp-invoice-402.pdf"
         );
+    }
+
+    #[test]
+    fn detects_pii_in_ocr_blocks_without_false_positives() {
+        assert_eq!(
+            detect_pii_in_text("Contact: jane.doe@example.org"),
+            Some(PiiKind::Email)
+        );
+        assert_eq!(detect_pii_in_text("SSN: 123-45-6789"), Some(PiiKind::Ssn));
+        assert_eq!(
+            detect_pii_in_text("Call (555) 234-5678 ext 2"),
+            Some(PiiKind::Phone)
+        );
+        assert_eq!(
+            detect_pii_in_text("Card: 4532 0151 1283 0366"),
+            Some(PiiKind::CardNumber)
+        );
+        assert_eq!(detect_pii_in_text("Invoice Date: 2026-12-18 #90210"), None);
     }
 }

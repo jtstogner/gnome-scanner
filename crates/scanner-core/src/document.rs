@@ -1,11 +1,15 @@
 use crate::error::{Result, ScannerError};
 use crate::imaging::{
-    apply_transforms, export_image, is_blank_page, ImageExportFormat, PageTransforms,
+    apply_transforms, export_image, is_blank_page, split_image_vertically, ImageExportFormat,
+    PageTransforms, StampKind,
 };
+use crate::ocr::OcrResult;
 use crate::pdf_import::import_pdf_pages;
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -439,13 +443,251 @@ impl DocumentSession {
         Ok(apply_transforms(&raw, &page.transforms))
     }
 
-    /// Renders all pages sequentially.
+    /// Renders all pages sequentially or in parallel according to page count.
     pub fn render_all(&self) -> Result<Vec<(DynamicImage, u32)>> {
-        let mut out = Vec::with_capacity(self.pages.len());
-        for (i, page) in self.pages.iter().enumerate() {
-            out.push((self.render_page(i)?, page.dpi));
+        let indices: Vec<usize> = (0..self.pages.len()).collect();
+        self.render_pages(&indices)
+    }
+
+    /// Renders a chosen subset of page indices in parallel while preserving exact output order.
+    pub fn render_pages(&self, indices: &[usize]) -> Result<Vec<(DynamicImage, u32)>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if indices.len() == 1 {
+            let idx = indices[0];
+            let dpi = self.pages.get(idx).map(|p| p.dpi).ok_or_else(|| {
+                ScannerError::InvalidDocument(format!("Page index {idx} out of bounds"))
+            })?;
+            return Ok(vec![(self.render_page(idx)?, dpi)]);
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(indices.len())
+            .min(8);
+        type RenderedSlot = Option<Result<(DynamicImage, u32)>>;
+        let next_slot = AtomicUsize::new(0);
+        let slots: Mutex<Vec<RenderedSlot>> =
+            Mutex::new((0..indices.len()).map(|_| None).collect());
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let pos = next_slot.fetch_add(1, Ordering::Relaxed);
+                    if pos >= indices.len() {
+                        break;
+                    }
+                    let page_idx = indices[pos];
+                    let res = self
+                        .render_page(page_idx)
+                        .map(|img| (img, self.pages[page_idx].dpi));
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[pos] = Some(res);
+                    }
+                });
+            }
+        });
+
+        let mut guard = slots
+            .into_inner()
+            .map_err(|_| ScannerError::InvalidDocument("Render lock poisoned".into()))?;
+        let mut out = Vec::with_capacity(indices.len());
+        for slot in guard.drain(..) {
+            match slot {
+                Some(Ok(item)) => out.push(item),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(ScannerError::InvalidDocument(
+                        "Parallel page render terminated early".into(),
+                    ))
+                }
+            }
         }
         Ok(out)
+    }
+
+    /// Bakes current transforms on page `index` and splits it vertically into two sequential pages.
+    pub fn split_page_vertically(
+        &mut self,
+        index: usize,
+        split_ratio: f32,
+    ) -> Result<(usize, usize)> {
+        let orig = self.pages.get(index).cloned().ok_or_else(|| {
+            ScannerError::InvalidDocument(format!("Page index {index} out of bounds"))
+        })?;
+        let rendered = self.render_page(index)?;
+        let (left_img, right_img) = split_image_vertically(&rendered, split_ratio);
+
+        let left_path = self.allocate_scan_path("png");
+        let right_path = self.allocate_scan_path("png");
+        export_image(&left_img, &left_path, ImageExportFormat::Png, 95)?;
+        export_image(&right_img, &right_path, ImageExportFormat::Png, 95)?;
+
+        self.record_undo_point();
+        let left_page = ScannedPage {
+            id: Uuid::new_v4().to_string(),
+            source_path: left_path,
+            dpi: orig.dpi,
+            transforms: PageTransforms::default(),
+            label: format!("{} (Left)", orig.label),
+        };
+        let right_page = ScannedPage {
+            id: Uuid::new_v4().to_string(),
+            source_path: right_path,
+            dpi: orig.dpi,
+            transforms: PageTransforms::default(),
+            label: format!("{} (Right)", orig.label),
+        };
+        self.pages.splice(index..=index, [left_page, right_page]);
+        let _ = self.save_manifest();
+        Ok((index, index + 1))
+    }
+
+    /// Exports the full working session (images, stamps, `session.json`, optional `ocr.json`) to `dest_dir`.
+    pub fn export_session_bundle(&self, dest_dir: &Path, ocr: Option<&OcrResult>) -> Result<()> {
+        if self.pages.is_empty() {
+            return Err(ScannerError::InvalidDocument(
+                "No pages in current session to save".to_string(),
+            ));
+        }
+        std::fs::create_dir_all(dest_dir)?;
+        let pages_dir = dest_dir.join("pages");
+        std::fs::create_dir_all(&pages_dir)?;
+
+        let mut exported_pages = Vec::with_capacity(self.pages.len());
+        let mut stamp_counter = 0usize;
+
+        for (i, page) in self.pages.iter().enumerate() {
+            let ext = page
+                .source_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("png");
+            let rel_page_name = format!("page_{:04}_{}.{}", i + 1, page.id, ext);
+            let dst_img = pages_dir.join(&rel_page_name);
+            std::fs::copy(&page.source_path, &dst_img)?;
+
+            let mut cloned = page.clone();
+            cloned.source_path = PathBuf::from("pages").join(rel_page_name);
+
+            for stamp in &mut cloned.transforms.stamps {
+                if let StampKind::Image { ref mut path } = stamp.kind {
+                    if path.is_file() {
+                        let stamps_dir = dest_dir.join("stamps");
+                        std::fs::create_dir_all(&stamps_dir)?;
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("stamp.png");
+                        stamp_counter += 1;
+                        let rel_stamp = format!("stamp_{:03}_{fname}", stamp_counter);
+                        std::fs::copy(&*path, stamps_dir.join(&rel_stamp))?;
+                        *path = PathBuf::from("stamps").join(rel_stamp);
+                    }
+                }
+            }
+            exported_pages.push(cloned);
+        }
+
+        let manifest = SessionManifest {
+            page_counter: self.page_counter,
+            pages: exported_pages,
+        };
+        std::fs::write(
+            dest_dir.join("session.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        if let Some(ocr_res) = ocr {
+            std::fs::write(
+                dest_dir.join("ocr.json"),
+                serde_json::to_string_pretty(ocr_res)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Imports a saved `.gscan` session bundle directory into a fresh `DocumentSession` + optional OCR.
+    pub fn import_session_bundle(src_dir: &Path) -> Result<(Self, Option<OcrResult>)> {
+        let manifest_path = src_dir.join("session.json");
+        if !manifest_path.is_file() {
+            return Err(ScannerError::InvalidDocument(format!(
+                "No session.json found in {}",
+                src_dir.display()
+            )));
+        }
+        let raw = std::fs::read_to_string(&manifest_path)?;
+        let manifest: SessionManifest = serde_json::from_str(&raw)?;
+
+        let mut session = Self::new()?;
+        session.page_counter = manifest.page_counter;
+
+        for mut page in manifest.pages {
+            let src_img = if page.source_path.is_relative() {
+                src_dir.join(&page.source_path)
+            } else {
+                page.source_path.clone()
+            };
+            if !src_img.is_file() {
+                continue;
+            }
+            let ext = src_img
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("png");
+            let dest_img = session.allocate_scan_path(ext);
+            std::fs::copy(&src_img, &dest_img)?;
+            page.source_path = dest_img;
+
+            for stamp in &mut page.transforms.stamps {
+                if let StampKind::Image { ref mut path } = stamp.kind {
+                    let src_stamp = if path.is_relative() {
+                        src_dir.join(&*path)
+                    } else {
+                        path.clone()
+                    };
+                    if src_stamp.is_file() {
+                        let stamps_dir = session.work_dir().join("stamps");
+                        std::fs::create_dir_all(&stamps_dir)?;
+                        let fname = src_stamp
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("stamp.png");
+                        let dest_stamp = stamps_dir.join(format!("{}_{fname}", Uuid::new_v4()));
+                        std::fs::copy(&src_stamp, &dest_stamp)?;
+                        *path = dest_stamp;
+                    }
+                }
+            }
+            session.pages.push(page);
+        }
+
+        if session.pages.is_empty() {
+            return Err(ScannerError::InvalidDocument(format!(
+                "No readable page images found in {}",
+                src_dir.display()
+            )));
+        }
+
+        let ocr = {
+            let ocr_path = src_dir.join("ocr.json");
+            if ocr_path.is_file() {
+                std::fs::read_to_string(&ocr_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<OcrResult>(&s).ok())
+                    .map(|mut o| {
+                        o.ensure_block_ids();
+                        o
+                    })
+            } else {
+                None
+            }
+        };
+
+        Ok((session, ocr))
     }
 
     /// Exports all pages as numbered image files inside `output_dir`.
@@ -608,5 +850,35 @@ mod tests {
 
         let by_count = session.split_batches_by_fixed_count(2);
         assert_eq!(by_count, vec![vec![0, 1], vec![2, 3], vec![4]]);
+    }
+
+    #[test]
+    fn splits_page_vertically_renders_parallel_and_round_trips_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let p = temp.path().join("spread.png");
+        create_inked_png(&p, 200, 100);
+
+        let mut session = DocumentSession::new().unwrap();
+        session.import_files(&[p], 300).unwrap();
+        let (li, ri) = session.split_page_vertically(0, 0.5).unwrap();
+        assert_eq!((li, ri), (0, 1));
+        assert_eq!(session.len(), 2);
+        assert!(session.pages()[0].label.ends_with("(Left)"));
+        assert!(session.pages()[1].label.ends_with("(Right)"));
+
+        let rendered = session.render_all().unwrap();
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[0].0.width(), 100);
+        assert_eq!(rendered[1].0.width(), 100);
+
+        let bundle_dir = temp.path().join("work.gscan");
+        session.export_session_bundle(&bundle_dir, None).unwrap();
+        let (reopened, ocr) = DocumentSession::import_session_bundle(&bundle_dir).unwrap();
+        assert!(ocr.is_none());
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.pages()[0].label, session.pages()[0].label);
+
+        assert!(session.undo());
+        assert_eq!(session.len(), 1);
     }
 }

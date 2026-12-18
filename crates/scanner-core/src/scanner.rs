@@ -8,12 +8,21 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Live scan progress emitted while `scanimage --progress` acquires a page.
-#[derive(Debug, Clone, PartialEq)]
+/// Live scan progress emitted while scanning a page.
+#[derive(Debug, Clone)]
 pub struct ScanProgress {
     pub fraction: f32,
     pub page_number: Option<usize>,
     pub message: String,
+    pub preview_image: Option<Arc<image::DynamicImage>>,
+}
+
+impl PartialEq for ScanProgress {
+    fn eq(&self, other: &Self) -> bool {
+        self.fraction == other.fraction
+            && self.page_number == other.page_number
+            && self.message == other.message
+    }
 }
 
 /// Represents a SANE scanner device discovered via `scanimage`.
@@ -226,11 +235,11 @@ fn run_scanimage_with_timeout(args: &[&str], timeout: Duration) -> Result<std::p
 const DEVICE_RECORD_START: &str = "@@GNOME_SCANNER_DEV@@\t";
 const DEVICE_RECORD_END: &str = "\t@@END@@";
 
-fn is_valid_device_name(name: &str) -> bool {
+pub(crate) fn is_valid_device_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(|c| c.is_control() || c == '\u{FFFD}')
 }
 
-fn sanitize_device_field(raw: &str) -> String {
+pub(crate) fn sanitize_device_field(raw: &str) -> String {
     raw.chars()
         .filter(|c| !c.is_control() && *c != '\u{FFFD}')
         .collect::<String>()
@@ -238,8 +247,20 @@ fn sanitize_device_field(raw: &str) -> String {
         .to_string()
 }
 
+/// Returns `"libsane"` when direct `libsane.so.1` FFI is active, or `"scanimage"` when using the CLI fallback.
+pub fn active_scanner_backend() -> &'static str {
+    if crate::sane_ffi::is_available() {
+        "libsane"
+    } else {
+        "scanimage"
+    }
+}
+
 /// Discovers connected SANE scanner devices.
 pub fn list_devices(include_video: bool, timeout: Duration) -> Result<Vec<ScannerDevice>> {
+    if crate::sane_ffi::is_available() {
+        return crate::sane_ffi::list_devices(include_video);
+    }
     let output = run_scanimage_with_timeout(
         &["-f", "%n@@GNOME_SCANNER_DEV@@\t%d\t%v\t%m\t%t\t@@END@@%n"],
         timeout,
@@ -561,15 +582,63 @@ fn probe_capabilities_once(
     Ok(parse_capabilities(&stdout))
 }
 
-/// Queries `scanimage -d <device> [--source <source>] -A` and parses supported sources, modes,
-/// DPIs, duplex, and bed bounds, automatically retrying `airscan` slot shifts (`e0`/`e1`).
-pub fn probe_capabilities_for_source(
+/// Returns the IPv4 address associated with `dev`, if present in its SANE URI or type metadata.
+pub fn extract_device_ip(dev: &ScannerDevice) -> Option<String> {
+    extract_ipv4(&dev.name).or_else(|| extract_ipv4(&dev.device_type))
+}
+
+fn extract_uri_port(name: &str) -> Option<u16> {
+    let ip = extract_ipv4(name)?;
+    let (_, after_ip) = name.split_once(&ip)?;
+    let after_colon = after_ip.strip_prefix(':')?;
+    let digits: String = after_colon
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
+/// Checks TCP reachability for network scanners (`Some(true)` = reachable, `Some(false)` = offline,
+/// `None` = non-IP/local USB scanner).
+pub fn is_network_scanner_reachable(
+    dev: &ScannerDevice,
+    per_port_timeout: Duration,
+) -> Option<bool> {
+    let ip_str = extract_device_ip(dev)?;
+    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    let mut ports: Vec<u16> = Vec::with_capacity(5);
+    if let Some(explicit) = extract_uri_port(&dev.name) {
+        ports.push(explicit);
+    }
+    for p in [443u16, 8080, 80, 5357] {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    for port in ports {
+        let addr = std::net::SocketAddr::from((ip, port));
+        if std::net::TcpStream::connect_timeout(&addr, per_port_timeout).is_ok() {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Queries `libsane` (or `scanimage -d <device> -A` fallback) for capabilities and returns
+/// `(resolved_device_name, capabilities)`.
+pub fn probe_capabilities_for_source_resolved(
     device: &str,
     source: Option<&str>,
     timeout: Duration,
-) -> Result<ScannerCapabilities> {
+) -> Result<(String, ScannerCapabilities)> {
+    if crate::sane_ffi::is_available() {
+        return crate::sane_ffi::probe_capabilities_for_source_resolved(device, source);
+    }
     let first_err = match probe_capabilities_once(device, source, timeout) {
-        Ok(caps) => return Ok(caps),
+        Ok(caps) => return Ok((device.to_string(), caps)),
         Err(err) if is_device_open_invalid_arg(&err) => err,
         Err(err) => return Err(err),
     };
@@ -578,7 +647,7 @@ pub fn probe_capabilities_for_source(
     for alt in airscan_slot_alternates(device) {
         tried.push(alt.clone());
         match probe_capabilities_once(&alt, source, timeout) {
-            Ok(caps) => return Ok(caps),
+            Ok(caps) => return Ok((alt, caps)),
             Err(err) if is_device_open_invalid_arg(&err) => continue,
             Err(err) => return Err(err),
         }
@@ -586,11 +655,101 @@ pub fn probe_capabilities_for_source(
 
     if let Some(live) = resolve_live_airscan_device(device, Duration::from_secs(15)) {
         if !tried.contains(&live) {
-            return probe_capabilities_once(&live, source, timeout);
+            let caps = probe_capabilities_once(&live, source, timeout)?;
+            return Ok((live, caps));
         }
     }
 
     Err(first_err)
+}
+
+/// Queries `libsane` option descriptors (or `scanimage -d <device> -A` fallback) for sources,
+/// modes, DPIs, duplex, and bed bounds, automatically retrying `airscan` slot shifts (`e0`/`e1`).
+pub fn probe_capabilities_for_source(
+    device: &str,
+    source: Option<&str>,
+    timeout: Duration,
+) -> Result<ScannerCapabilities> {
+    probe_capabilities_for_source_resolved(device, source, timeout).map(|(_, caps)| caps)
+}
+
+/// Fast startup check against cached SANE devices: verifies network reachability (when IP-based)
+/// and directly probes the preferred/primary scanner's live capabilities without a slow full-SANE sweep.
+/// Returns `(online_devices, Some((resolved_name, caps)))` when at least one cached scanner responds,
+/// or `(Vec::new(), None)` when none are online so the caller can fall back to full `list_devices`.
+pub fn check_cached_devices(
+    cached: &[ScannerDevice],
+    preferred_name: Option<&str>,
+    include_video: bool,
+    probe_timeout: Duration,
+) -> (Vec<ScannerDevice>, Option<(String, ScannerCapabilities)>) {
+    let mut ip_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut reachable: Vec<ScannerDevice> = Vec::new();
+
+    for dev in cached {
+        if !dev.is_valid() || (!include_video && dev.is_video_device) {
+            continue;
+        }
+        if reachable.iter().any(|existing| existing.name == dev.name) {
+            continue;
+        }
+        let is_online = if let Some(ip) = extract_device_ip(dev) {
+            if let Some(&cached_ok) = ip_cache.get(&ip) {
+                cached_ok
+            } else {
+                let ok =
+                    is_network_scanner_reachable(dev, Duration::from_millis(180)).unwrap_or(true);
+                ip_cache.insert(ip, ok);
+                ok
+            }
+        } else {
+            true
+        };
+        if is_online {
+            reachable.push(dev.clone());
+        }
+    }
+
+    if reachable.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    let preferred_identity = preferred_name.and_then(|pref| {
+        reachable
+            .iter()
+            .find(|d| d.name == pref)
+            .map(device_identity_key)
+    });
+
+    let mut candidates = deduplicate_devices(&reachable);
+    if let Some(pref) = preferred_name {
+        if let Some(pos) = candidates.iter().position(|d| d.name == pref) {
+            let item = candidates.remove(pos);
+            candidates.insert(0, item);
+        } else if let Some(ref pref_id) = preferred_identity {
+            if let Some(pos) = candidates
+                .iter()
+                .position(|d| &device_identity_key(d) == pref_id)
+            {
+                let item = candidates.remove(pos);
+                candidates.insert(0, item);
+            }
+        }
+    }
+
+    for cand in &candidates {
+        if let Ok((resolved_name, caps)) =
+            probe_capabilities_for_source_resolved(&cand.name, None, probe_timeout)
+        {
+            if let Some(entry) = reachable.iter_mut().find(|d| d.name == cand.name) {
+                entry.name = resolved_name.clone();
+            }
+            reachable.sort_by_key(|d| (backend_priority(&d.name), d.name.clone()));
+            return (reachable, Some((resolved_name, caps)));
+        }
+    }
+
+    (Vec::new(), None)
 }
 
 /// Queries `scanimage -d <device> -A` and parses supported sources, modes, DPIs, duplex, and bed bounds.
@@ -606,7 +765,7 @@ fn strip_default_bracket(raw: &str) -> &str {
     }
 }
 
-fn is_adf_name(name: &str) -> bool {
+pub(crate) fn is_adf_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("adf")
         || lower.contains("feeder")
@@ -614,7 +773,7 @@ fn is_adf_name(name: &str) -> bool {
         || lower.contains("duplex")
 }
 
-fn is_flatbed_name(name: &str) -> bool {
+pub(crate) fn is_flatbed_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("flatbed") || lower.contains("platen")
 }
@@ -814,6 +973,7 @@ where
                     fraction,
                     page_number,
                     message,
+                    preview_image: None,
                 });
             } else {
                 non_progress_lines.push(seg);
@@ -932,6 +1092,30 @@ pub fn scan_single_cancellable<F>(
 where
     F: FnMut(ScanProgress) + Send + 'static,
 {
+    scan_single_with_decoded(config, output_path, timeout, cancel, on_progress).map(|(p, _)| p)
+}
+
+/// Scans a single page and also returns the in-memory decoded image when acquired via `libsane`
+/// so callers can populate preview caches without re-reading the encoded PNG from disk.
+pub fn scan_single_with_decoded<F>(
+    config: &ScanJobConfig,
+    output_path: &Path,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<(PathBuf, Option<image::DynamicImage>)>
+where
+    F: FnMut(ScanProgress) + Send + 'static,
+{
+    if crate::sane_ffi::is_available() {
+        return crate::sane_ffi::scan_single_with_decoded(
+            config,
+            output_path,
+            timeout,
+            cancel,
+            on_progress,
+        );
+    }
     ensure_scanimage_exists()?;
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -945,7 +1129,7 @@ where
         cancel.as_ref(),
         Arc::clone(&progress_cb),
     ) {
-        Ok(path) => return Ok(path),
+        Ok(path) => return Ok((path, None)),
         Err(err) if is_device_open_invalid_arg(&err) => err,
         Err(err) => return Err(err),
     };
@@ -965,7 +1149,7 @@ where
             cancel.as_ref(),
             Arc::clone(&progress_cb),
         ) {
-            Ok(path) => return Ok(path),
+            Ok(path) => return Ok((path, None)),
             Err(err) if is_device_open_invalid_arg(&err) => continue,
             Err(err) => return Err(err),
         }
@@ -984,7 +1168,8 @@ where
                 timeout,
                 cancel.as_ref(),
                 progress_cb,
-            );
+            )
+            .map(|p| (p, None));
         }
     }
 
@@ -1127,16 +1312,51 @@ where
     FP: FnMut(PathBuf),
     FG: FnMut(ScanProgress) + Send + 'static,
 {
+    scan_adf_batch_with_decoded(
+        config,
+        output_dir,
+        timeout,
+        cancel,
+        move |p, _| on_page_scanned(p),
+        on_progress,
+    )
+}
+
+/// Scans pages from an ADF into `output_dir`, also passing each page's decoded `DynamicImage`
+/// when acquired via `libsane` so callers can populate preview caches with zero re-decoding.
+pub fn scan_adf_batch_with_decoded<FP, FG>(
+    config: &ScanJobConfig,
+    output_dir: &Path,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+    mut on_page_scanned: FP,
+    on_progress: FG,
+) -> Result<Vec<PathBuf>>
+where
+    FP: FnMut(PathBuf, Option<image::DynamicImage>),
+    FG: FnMut(ScanProgress) + Send + 'static,
+{
+    if crate::sane_ffi::is_available() {
+        return crate::sane_ffi::scan_adf_batch_with_decoded(
+            config,
+            output_dir,
+            timeout,
+            cancel,
+            on_page_scanned,
+            on_progress,
+        );
+    }
     ensure_scanimage_exists()?;
     std::fs::create_dir_all(output_dir)?;
 
+    let mut forward = |p: PathBuf| on_page_scanned(p, None);
     let progress_cb = Arc::new(std::sync::Mutex::new(on_progress));
     let first_err = match scan_adf_batch_once(
         config,
         output_dir,
         timeout,
         cancel.as_ref(),
-        &mut on_page_scanned,
+        &mut forward,
         Arc::clone(&progress_cb),
     ) {
         Ok(pages) => return Ok(pages),
@@ -1157,7 +1377,7 @@ where
             output_dir,
             timeout,
             cancel.as_ref(),
-            &mut on_page_scanned,
+            &mut forward,
             Arc::clone(&progress_cb),
         ) {
             Ok(pages) => return Ok(pages),
@@ -1178,7 +1398,7 @@ where
                 output_dir,
                 timeout,
                 cancel.as_ref(),
-                &mut on_page_scanned,
+                &mut forward,
                 progress_cb,
             );
         }
@@ -1610,5 +1830,59 @@ All options specific to device `airscan:e0:HP LaserJet Pro MFP 3101-3108 [C2C1A8
             ]
         );
         assert!(airscan_slot_alternates("escl:https://10.0.2.247:443").is_empty());
+    }
+
+    #[test]
+    fn extracts_ip_and_uri_port_for_reachability() {
+        let escl = ScannerDevice {
+            name: "escl:https://10.0.2.247:443".into(),
+            vendor: "HP".into(),
+            model: "MFP".into(),
+            device_type: "platen".into(),
+            is_video_device: false,
+        };
+        assert_eq!(extract_device_ip(&escl).as_deref(), Some("10.0.2.247"));
+        assert_eq!(extract_uri_port(&escl.name), Some(443));
+
+        let airscan = ScannerDevice {
+            name: "airscan:e0:HP MFP".into(),
+            vendor: "HP".into(),
+            model: "MFP".into(),
+            device_type: "ip=10.0.2.247".into(),
+            is_video_device: false,
+        };
+        assert_eq!(extract_device_ip(&airscan).as_deref(), Some("10.0.2.247"));
+        assert_eq!(extract_uri_port(&airscan.name), None);
+
+        let usb = ScannerDevice {
+            name: "genesys:libusb:001:004".into(),
+            vendor: "Canon".into(),
+            model: "LiDE".into(),
+            device_type: "flatbed scanner".into(),
+            is_video_device: false,
+        };
+        assert_eq!(extract_device_ip(&usb), None);
+        assert_eq!(
+            is_network_scanner_reachable(&usb, Duration::from_millis(50)),
+            None
+        );
+    }
+
+    #[test]
+    fn check_cached_devices_returns_empty_for_empty_or_invalid_cache() {
+        let (devs, caps) = check_cached_devices(&[], None, false, Duration::from_secs(1));
+        assert!(devs.is_empty());
+        assert!(caps.is_none());
+
+        let only_bad = vec![ScannerDevice {
+            name: "\u{FFFD}bad".into(),
+            vendor: "V".into(),
+            model: "M".into(),
+            device_type: "T".into(),
+            is_video_device: false,
+        }];
+        let (devs2, caps2) = check_cached_devices(&only_bad, None, true, Duration::from_secs(1));
+        assert!(devs2.is_empty());
+        assert!(caps2.is_none());
     }
 }

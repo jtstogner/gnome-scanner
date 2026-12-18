@@ -1,6 +1,35 @@
 use crate::app::ScannerApp;
 use crate::theme::accent_color;
 use eframe::egui;
+use std::time::Duration;
+
+fn handle_thumbnail_click(app: &mut ScannerApp, ctx: &egui::Context, idx: usize) {
+    let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.mac_cmd, i.modifiers.shift));
+    if shift {
+        let anchor = app.selected_page.unwrap_or(idx);
+        let lo = anchor.min(idx);
+        let hi = anchor.max(idx);
+        app.selected_pages.clear();
+        for p in lo..=hi {
+            app.selected_pages.insert(p);
+        }
+        app.selected_page = Some(idx);
+    } else if ctrl {
+        if app.selected_pages.contains(&idx) {
+            if app.selected_pages.len() > 1 {
+                app.selected_pages.remove(&idx);
+                if app.selected_page == Some(idx) {
+                    app.selected_page = app.selected_pages.iter().next().copied();
+                }
+            }
+        } else {
+            app.selected_pages.insert(idx);
+            app.selected_page = Some(idx);
+        }
+    } else {
+        app.select_single_page(idx);
+    }
+}
 
 pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
     let max_left = (ctx.screen_rect().width() * 0.28).max(190.0);
@@ -24,6 +53,8 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                     {
                         app.session.clear();
                         app.selected_page = None;
+                        app.selected_pages.clear();
+                        app.selected_stamp_id = None;
                         app.duplex_front_count = None;
                         app.invalidate_ocr();
                         app.clear_texture_caches();
@@ -98,6 +129,44 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                 });
             }
 
+            if app.selected_pages.len() > 1 {
+                ui.add_space(4.0);
+                egui::Frame::group(ui.style())
+                    .fill(accent_color(app.dark_mode).gamma_multiply(0.14))
+                    .show(ui, |ui| {
+                        ui.small(format!(
+                            "{} pages selected (Ctrl/Shift+Click)",
+                            app.selected_pages.len()
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !app.is_busy(),
+                                    egui::Button::new("Rotate 90°").small(),
+                                )
+                                .clicked()
+                            {
+                                app.rotate_selected_pages_cw();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !app.is_busy(),
+                                    egui::Button::new("Export PDF...").small(),
+                                )
+                                .clicked()
+                            {
+                                app.export_selected_pages_pdf_dialog(ctx);
+                            }
+                            if ui
+                                .add_enabled(!app.is_busy(), egui::Button::new("Delete").small())
+                                .clicked()
+                            {
+                                app.delete_selected_pages();
+                            }
+                        });
+                    });
+            }
+
             ui.separator();
 
             let page_count = app.session.len();
@@ -105,24 +174,35 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
             let mut move_down_req: Option<usize> = None;
             let mut delete_req: Option<usize> = None;
             let mut dnd_move: Option<(usize, usize)> = None;
+            let mut clicked_idx: Option<usize> = None;
+            let mut any_pending_thumb = false;
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for idx in 0..page_count {
-                    let is_selected = app.selected_page == Some(idx);
+                    let is_primary = app.selected_page == Some(idx);
+                    let is_multi = app.selected_pages.contains(&idx);
                     let label = app.session.pages()[idx].label.clone();
                     let dpi = app.session.pages()[idx].dpi;
                     let thumb_opt = app.ensure_thumb_texture(ctx, idx);
+                    if thumb_opt.is_none() {
+                        any_pending_thumb = true;
+                    }
 
                     let item_id = ui.make_persistent_id(format!("page_card_{idx}"));
-                    let (_drop_rect, dropped_payload) = ui.dnd_drop_zone::<usize, ()>(
+                    let (drop_resp, dropped_payload) = ui.dnd_drop_zone::<usize, ()>(
                         egui::Frame::group(ui.style())
-                            .fill(if is_selected {
+                            .fill(if is_primary || is_multi {
                                 accent_color(app.dark_mode).gamma_multiply(0.20)
                             } else {
                                 ui.visuals().faint_bg_color
                             })
-                            .stroke(if is_selected {
-                                egui::Stroke::new(1.5_f32, accent_color(app.dark_mode))
+                            .stroke(if is_primary {
+                                egui::Stroke::new(1.8_f32, accent_color(app.dark_mode))
+                            } else if is_multi {
+                                egui::Stroke::new(
+                                    1.2_f32,
+                                    accent_color(app.dark_mode).gamma_multiply(0.75),
+                                )
                             } else {
                                 ui.visuals().widgets.noninteractive.bg_stroke
                             }),
@@ -138,17 +218,40 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                                             .sense(egui::Sense::click()),
                                     );
                                     if img_resp.clicked() {
-                                        app.selected_page = Some(idx);
+                                        clicked_idx = Some(idx);
+                                    }
+                                } else {
+                                    let (box_rect, ph_resp) = ui.allocate_exact_size(
+                                        egui::vec2(130.0, 96.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        box_rect,
+                                        4.0,
+                                        ui.visuals().extreme_bg_color,
+                                    );
+                                    ui.put(
+                                        egui::Rect::from_center_size(
+                                            box_rect.center(),
+                                            egui::vec2(20.0, 20.0),
+                                        ),
+                                        egui::Spinner::new(),
+                                    );
+                                    if ph_resp.clicked() {
+                                        clicked_idx = Some(idx);
                                     }
                                 }
                             });
 
                             ui.horizontal(|ui| {
                                 if ui
-                                    .selectable_label(is_selected, format!("#{} {label}", idx + 1))
+                                    .selectable_label(
+                                        is_primary || is_multi,
+                                        format!("#{} {label}", idx + 1),
+                                    )
                                     .clicked()
                                 {
-                                    app.selected_page = Some(idx);
+                                    clicked_idx = Some(idx);
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -191,6 +294,17 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                             });
                         },
                     );
+                    if drop_resp.response.contains_pointer()
+                        && egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
+                    {
+                        ui.painter().line_segment(
+                            [
+                                drop_resp.response.rect.left_top(),
+                                drop_resp.response.rect.right_top(),
+                            ],
+                            egui::Stroke::new(3.0_f32, accent_color(app.dark_mode)),
+                        );
+                    }
                     if let Some(from_idx) = dropped_payload {
                         if *from_idx != idx {
                             dnd_move = Some((*from_idx, idx));
@@ -200,32 +314,40 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                 }
             });
 
-            if let Some((from_idx, to_idx)) = dnd_move {
+            if any_pending_thumb {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+
+            if let Some(idx) = clicked_idx {
+                handle_thumbnail_click(app, ctx, idx);
+            } else if let Some((from_idx, to_idx)) = dnd_move {
                 if app.session.move_page(from_idx, to_idx) {
-                    app.selected_page = Some(to_idx);
+                    app.select_single_page(to_idx);
                     app.invalidate_ocr();
                     app.status_message =
                         format!("Moved page {} to position {}", from_idx + 1, to_idx + 1);
                 }
             } else if let Some(idx) = move_up_req {
                 if let Some(new_idx) = app.session.move_up(idx) {
-                    app.selected_page = Some(new_idx);
+                    app.select_single_page(new_idx);
                     app.invalidate_ocr();
                 }
             } else if let Some(idx) = move_down_req {
                 if let Some(new_idx) = app.session.move_down(idx) {
-                    app.selected_page = Some(new_idx);
+                    app.select_single_page(new_idx);
                     app.invalidate_ocr();
                 }
             } else if let Some(idx) = delete_req {
                 if let Some(removed) = app.session.remove_page(idx) {
                     app.remove_thumb_from_cache(&removed.id);
                 }
+                app.selected_pages.clear();
                 app.invalidate_ocr();
                 if app.session.is_empty() {
                     app.selected_page = None;
-                } else if let Some(sel) = app.selected_page {
-                    app.selected_page = Some(sel.min(app.session.len() - 1));
+                } else {
+                    let next = app.selected_page.unwrap_or(0).min(app.session.len() - 1);
+                    app.select_single_page(next);
                 }
             }
         });

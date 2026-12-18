@@ -84,10 +84,55 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_auto_save_scans() -> bool {
+    true
+}
+
+/// Returns the default folder used when saving scanned images.
+pub fn default_images_folder() -> PathBuf {
+    dirs::picture_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Returns the default folder used when saving scanned PDF documents.
+pub fn default_documents_folder() -> PathBuf {
+    dirs::document_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Returns `dir.join(filename)` if unused, or appends `-2`, `-3`, ... before the extension to avoid overwriting.
+pub fn unique_path_in_dir(dir: &Path, filename: &str) -> PathBuf {
+    let direct = dir.join(filename);
+    if !direct.exists() {
+        return direct;
+    }
+    let path = Path::new(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("scan");
+    let ext = path.extension().and_then(|e| e.to_str());
+    for n in 2..10_000 {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}-{n}.{e}"),
+            _ => format!("{stem}-{n}"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    direct
+}
+
 /// Persisted user preferences and last-used scanner state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub cached_devices: Vec<ScannerDevice>,
     pub last_device: Option<ScannerDevice>,
     pub last_capabilities: Option<ScannerCapabilities>,
     pub last_source: Option<String>,
@@ -106,14 +151,21 @@ pub struct AppSettings {
     pub skipped_update_version: Option<String>,
     pub update_package_manager: Option<String>,
     pub watch_folder: Option<PathBuf>,
+    pub images_folder: Option<PathBuf>,
+    pub documents_folder: Option<PathBuf>,
+    #[serde(default = "default_auto_save_scans")]
+    pub auto_save_scans: bool,
     pub paperless_url: Option<String>,
     pub paperless_token: Option<String>,
     pub paperless_tags: String,
+    pub recent_sessions: Vec<PathBuf>,
+    pub saved_signature_path: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            cached_devices: Vec::new(),
             last_device: None,
             last_capabilities: None,
             last_source: None,
@@ -131,9 +183,14 @@ impl Default for AppSettings {
             skipped_update_version: None,
             update_package_manager: None,
             watch_folder: None,
+            images_folder: None,
+            documents_folder: None,
+            auto_save_scans: default_auto_save_scans(),
             paperless_url: None,
             paperless_token: None,
             paperless_tags: String::new(),
+            recent_sessions: Vec::new(),
+            saved_signature_path: None,
         }
     }
 }
@@ -199,6 +256,11 @@ fn utc_date_prefix() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+/// Returns today's UTC date string (`YYYY-MM-DD`) suitable for stamps and filenames.
+pub fn today_date_string() -> String {
+    utc_date_prefix()
+}
+
 /// Generates a dated, filesystem-safe export filename (e.g. `2026-12-14_invoice.pdf`).
 pub fn suggest_export_filename(hint: Option<&str>, ext: &str) -> String {
     let date = utc_date_prefix();
@@ -237,6 +299,13 @@ mod tests {
         let path = dir.path().join("gnome-scanner/settings.json");
 
         let settings = AppSettings {
+            cached_devices: vec![ScannerDevice {
+                name: "airscan:e0:HP LaserJet Pro".to_string(),
+                vendor: "HP".to_string(),
+                model: "LaserJet Pro".to_string(),
+                device_type: "network scanner".to_string(),
+                is_video_device: false,
+            }],
             last_device: Some(ScannerDevice {
                 name: "airscan:e0:HP LaserJet Pro".to_string(),
                 vendor: "HP".to_string(),
@@ -268,9 +337,14 @@ mod tests {
             skipped_update_version: Some("0.0.4".to_string()),
             update_package_manager: Some("apt-get".to_string()),
             watch_folder: Some(PathBuf::from("/tmp/consume")),
+            images_folder: Some(PathBuf::from("/tmp/pictures")),
+            documents_folder: Some(PathBuf::from("/tmp/documents")),
+            auto_save_scans: false,
             paperless_url: Some("https://paperless.local".to_string()),
             paperless_token: Some("tok-123".to_string()),
             paperless_tags: "scanned, inbox".to_string(),
+            recent_sessions: vec![PathBuf::from("/tmp/session.gscan")],
+            saved_signature_path: Some(PathBuf::from("/tmp/sig.png")),
         };
 
         save_settings_to(&path, &settings).unwrap();
@@ -306,5 +380,20 @@ mod tests {
         assert!(name.ends_with("_invoice-42-acme-corp.pdf"));
         assert_eq!(&name[4..5], "-");
         assert_eq!(&name[7..8], "-");
+    }
+
+    #[test]
+    fn unique_path_in_dir_avoids_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = unique_path_in_dir(dir.path(), "2026-12-18_scan.png");
+        assert_eq!(first, dir.path().join("2026-12-18_scan.png"));
+        std::fs::write(&first, b"a").unwrap();
+
+        let second = unique_path_in_dir(dir.path(), "2026-12-18_scan.png");
+        assert_eq!(second, dir.path().join("2026-12-18_scan-2.png"));
+        std::fs::write(&second, b"b").unwrap();
+
+        let third = unique_path_in_dir(dir.path(), "2026-12-18_scan.png");
+        assert_eq!(third, dir.path().join("2026-12-18_scan-3.png"));
     }
 }

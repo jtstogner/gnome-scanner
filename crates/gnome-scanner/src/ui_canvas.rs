@@ -1,4 +1,4 @@
-use crate::app::{AnnotationTool, CropHandle, ScannerApp};
+use crate::app::{AnnotationTool, CropHandle, ScannerApp, ZoomMode};
 use crate::theme::accent_color;
 use eframe::egui;
 use scanner_core::{AnnotationKind, CropRect};
@@ -50,7 +50,12 @@ fn render_active_banners(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egu
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.strong("Querying scanner capabilities...");
+                    let title = if app.status_message.is_empty() {
+                        "Querying scanner capabilities..."
+                    } else {
+                        &app.status_message
+                    };
+                    ui.strong(title);
                     if elapsed_secs > 0 {
                         ui.small(format!("({elapsed_secs}s)"));
                     }
@@ -149,6 +154,23 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
         render_active_banners(app, ctx, ui);
 
         let Some(page_idx) = app.selected_page else {
+            if app.is_scanning {
+                if let Some((ref tex, dims)) = app.live_scan_preview {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                    let avail = ui.available_size();
+                    let img_size = egui::vec2(dims[0].max(1) as f32, dims[1].max(1) as f32);
+                    let scale = ((avail.x - 40.0) / img_size.x)
+                        .min((avail.y - 60.0) / img_size.y)
+                        .max(0.05);
+                    let disp = img_size * scale;
+                    ui.vertical_centered(|ui| {
+                        ui.small("Live progressive scan preview");
+                        ui.add_space(4.0);
+                        ui.image((tex.id(), disp));
+                    });
+                    return;
+                }
+            }
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(36.0);
@@ -158,18 +180,28 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                     }
                     ui.heading("No Scanned Pages Yet");
                     ui.add_space(8.0);
-                    ui.label("Select a SANE scanner above and click Scan Page (or Scan ADF),");
+                    ui.label("Select a SANE scanner above and choose Scan Image or Scan Document,");
                     ui.label("or drag & drop / Import images or PDFs for editing, PDF export & Docling OCR.");
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
+                        let can_scan = !app.is_busy() && app.selected_device_idx.is_some();
                         if ui
-                            .add_enabled(
-                                !app.is_busy() && app.selected_device_idx.is_some(),
-                                egui::Button::new("Scan Page"),
+                            .add_enabled(can_scan, egui::Button::new("Scan Image"))
+                            .on_hover_text(
+                                "Scan image, open crop & editing tools, and save to Images folder",
                             )
                             .clicked()
                         {
-                            app.start_scan(ctx);
+                            app.start_scan_image(ctx);
+                        }
+                        if ui
+                            .add_enabled(can_scan, egui::Button::new("Scan Document"))
+                            .on_hover_text(
+                                "Scan document, open Docling OCR tab, and save to Documents folder",
+                            )
+                            .clicked()
+                        {
+                            app.start_scan_document(ctx);
                         }
                         if ui.button("Import Images / PDF...").clicked() {
                             app.import_files_dialog();
@@ -231,6 +263,9 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                 app.active_crop_handle = None;
                 if app.crop_mode {
                     app.dewarp_mode = false;
+                    app.book_split_mode = false;
+                    app.compare_mode = false;
+                    app.placing_stamp = None;
                     app.annotation_tool = AnnotationTool::None;
                 }
             }
@@ -257,7 +292,66 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                 app.active_dewarp_corner = None;
                 if app.dewarp_mode {
                     app.crop_mode = false;
+                    app.book_split_mode = false;
+                    app.compare_mode = false;
+                    app.placing_stamp = None;
                     app.annotation_tool = AnnotationTool::None;
+                }
+            }
+            if ui
+                .selectable_label(app.book_split_mode, "Book Split")
+                .on_hover_text("Split a two-up / book spread scan into Left and Right pages")
+                .clicked()
+            {
+                app.book_split_mode = !app.book_split_mode;
+                if app.book_split_mode {
+                    app.crop_mode = false;
+                    app.dewarp_mode = false;
+                    app.compare_mode = false;
+                    app.placing_stamp = None;
+                    app.annotation_tool = AnnotationTool::None;
+                }
+            }
+            if app.book_split_mode {
+                let split_btn = egui::Button::new(
+                    egui::RichText::new("Apply Split").color(egui::Color32::WHITE),
+                )
+                .fill(accent_color(app.dark_mode));
+                if ui.add_enabled(!app.is_busy(), split_btn).clicked() {
+                    app.split_selected_page(page_idx);
+                }
+                if ui.small_button("Cancel").clicked() {
+                    app.book_split_mode = false;
+                }
+            }
+            if ui
+                .selectable_label(app.compare_mode, "Compare")
+                .on_hover_text("Split-screen Before / After comparison (or hold Space anytime to peek raw scan)")
+                .clicked()
+            {
+                app.compare_mode = !app.compare_mode;
+                if app.compare_mode {
+                    app.crop_mode = false;
+                    app.dewarp_mode = false;
+                    app.book_split_mode = false;
+                    app.placing_stamp = None;
+                    app.annotation_tool = AnnotationTool::None;
+                }
+            }
+            if ui
+                .button("Sign / Stamp")
+                .on_hover_text("Draw/import a signature or place a date/status stamp")
+                .clicked()
+            {
+                app.show_signature_dialog = true;
+            }
+            if app.placing_stamp.is_some() {
+                ui.colored_label(
+                    accent_color(app.dark_mode),
+                    "Click page to place stamp",
+                );
+                if ui.small_button("Cancel").clicked() {
+                    app.placing_stamp = None;
                 }
             }
 
@@ -295,6 +389,9 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                 if next_tool != AnnotationTool::None {
                     app.crop_mode = false;
                     app.dewarp_mode = false;
+                    app.book_split_mode = false;
+                    app.compare_mode = false;
+                    app.placing_stamp = None;
                 }
             }
 
@@ -328,20 +425,22 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("+").on_hover_text("Zoom in (Ctrl+=)").clicked() {
-                    app.fit_to_view = false;
-                    app.zoom = (app.zoom * 1.2).min(4.0);
+                    app.zoom_mode = ZoomMode::Manual;
+                    app.zoom = (app.zoom * 1.2).min(5.0);
                 }
                 if ui.button("-").on_hover_text("Zoom out (Ctrl+-)").clicked() {
-                    app.fit_to_view = false;
-                    app.zoom = (app.zoom / 1.2).max(0.2);
+                    app.zoom_mode = ZoomMode::Manual;
+                    app.zoom = (app.zoom / 1.2).max(0.15);
                 }
                 ui.selectable_value(
-                    &mut app.fit_to_view,
-                    false,
+                    &mut app.zoom_mode,
+                    ZoomMode::Manual,
                     format!("{:.0}%", app.zoom * 100.0),
                 );
-                ui.selectable_value(&mut app.fit_to_view, true, "Fit")
-                    .on_hover_text("Fit page (Ctrl+0)");
+                ui.selectable_value(&mut app.zoom_mode, ZoomMode::FitWidth, "Fit W")
+                    .on_hover_text("Fit page width");
+                ui.selectable_value(&mut app.zoom_mode, ZoomMode::FitPage, "Fit")
+                    .on_hover_text("Fit whole page (Ctrl+0)");
             });
         });
         ui.separator();
@@ -349,71 +448,219 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
         render_ocr_search_bar(app, ui);
         render_selected_block_bar(app, ui, page_idx);
 
-        let tex_and_dims = if app.crop_mode || app.dewarp_mode {
-            app.ensure_uncropped_texture(ctx, page_idx)
+        let peek_original =
+            !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(egui::Key::Space));
+        let show_live_overlay = app.is_scanning && app.live_scan_preview.is_some();
+
+        let (tex, dims) = if show_live_overlay {
+            app.live_scan_preview.as_ref().cloned().unwrap()
         } else {
-            app.ensure_preview_texture(ctx, page_idx)
+            let tex_and_dims = if peek_original {
+                app.ensure_raw_texture(ctx, page_idx)
+                    .or_else(|| app.ensure_preview_texture(ctx, page_idx))
+            } else if app.crop_mode || app.dewarp_mode {
+                app.ensure_uncropped_texture(ctx, page_idx)
+            } else {
+                app.ensure_preview_texture(ctx, page_idx)
+            };
+            match tex_and_dims {
+                Some(pair) => pair,
+                None => {
+                    let is_pending = app
+                        .session
+                        .pages()
+                        .get(page_idx)
+                        .is_some_and(|p| app.pending_decodes.contains(&p.id));
+                    ui.centered_and_justified(|ui| {
+                        if is_pending {
+                            ctx.request_repaint_after(Duration::from_millis(60));
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Decoding high-resolution page preview...");
+                            });
+                        } else {
+                            ui.label("Unable to decode selected page image.");
+                        }
+                    });
+                    return;
+                }
+            }
         };
-        let Some((tex, dims)) = tex_and_dims else {
-            ui.label("Unable to decode selected page image.");
-            return;
+
+        let raw_compare_tex = if app.compare_mode && !show_live_overlay && !peek_original {
+            app.ensure_raw_texture(ctx, page_idx)
+        } else {
+            None
         };
 
         let avail = ui.available_size();
-        let img_size = egui::vec2(dims[0] as f32, dims[1] as f32);
-        let display_size = if app.fit_to_view {
-            let scale = ((avail.x - 24.0) / img_size.x.max(1.0))
-                .min((avail.y - 24.0) / img_size.y.max(1.0))
-                .max(0.05);
-            img_size * scale
-        } else {
-            img_size * app.zoom
+        let img_size = egui::vec2(dims[0].max(1) as f32, dims[1].max(1) as f32);
+        let fit_page_scale = ((avail.x - 24.0) / img_size.x.max(1.0))
+            .min((avail.y - 24.0) / img_size.y.max(1.0))
+            .max(0.05);
+        let fit_width_scale = ((avail.x - 24.0) / img_size.x.max(1.0)).max(0.05);
+        let effective_zoom = match app.zoom_mode {
+            ZoomMode::FitPage => fit_page_scale,
+            ZoomMode::FitWidth => fit_width_scale,
+            ZoomMode::Manual => app.zoom.max(0.15),
         };
+        let display_size = img_size * effective_zoom;
 
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let pad_x = ((avail.x - display_size.x) * 0.5).max(8.0);
-                let pad_y = ((avail.y - display_size.y) * 0.5).max(8.0);
-                let content_size =
-                    egui::vec2(display_size.x + pad_x * 2.0, display_size.y + pad_y * 2.0);
-                let (content_rect, resp) =
-                    ui.allocate_exact_size(content_size, egui::Sense::drag());
+        // Cursor-centered Ctrl+Scroll zoom
+        let viewport_rect = ui.available_rect_before_wrap();
+        let (scroll_delta_y, ctrl_held, pointer_pos) = ctx.input(|i| {
+            (
+                i.raw_scroll_delta.y,
+                i.modifiers.ctrl || i.modifiers.mac_cmd,
+                i.pointer.hover_pos(),
+            )
+        });
+        if ctrl_held && scroll_delta_y.abs() > 0.1 {
+            if let Some(ppos) = pointer_pos {
+                if viewport_rect.contains(ppos) {
+                    let factor = (1.0 + scroll_delta_y * 0.0025).clamp(0.75, 1.35);
+                    let next_zoom = (effective_zoom * factor).clamp(0.15, 5.0);
+                    let rel = ppos - viewport_rect.min;
+                    let pad_x = ((avail.x - display_size.x) * 0.5).max(8.0);
+                    let pad_y = ((avail.y - display_size.y) * 0.5).max(8.0);
+                    let img_pt_x = (rel.x - pad_x).max(0.0) / effective_zoom.max(0.05);
+                    let img_pt_y = (rel.y - pad_y).max(0.0) / effective_zoom.max(0.05);
+                    let next_disp = img_size * next_zoom;
+                    let next_pad_x = ((avail.x - next_disp.x) * 0.5).max(8.0);
+                    let next_pad_y = ((avail.y - next_disp.y) * 0.5).max(8.0);
+                    app.zoom_mode = ZoomMode::Manual;
+                    app.zoom = next_zoom;
+                    app.pending_scroll_offset = Some(egui::vec2(
+                        (next_pad_x + img_pt_x * next_zoom - rel.x).max(0.0),
+                        (next_pad_y + img_pt_y * next_zoom - rel.y).max(0.0),
+                    ));
+                }
+            }
+        }
 
-                let img_rect = egui::Rect::from_min_size(
-                    content_rect.min + egui::vec2(pad_x, pad_y),
-                    display_size,
+        let mut scroll_area = egui::ScrollArea::both().auto_shrink([false, false]);
+        if let Some(offset) = app.pending_scroll_offset.take() {
+            scroll_area = scroll_area.scroll_offset(offset);
+        }
+        scroll_area.show(ui, |ui| {
+            let pad_x = ((avail.x - display_size.x) * 0.5).max(8.0);
+            let pad_y = ((avail.y - display_size.y) * 0.5).max(8.0);
+            let content_size =
+                egui::vec2(display_size.x + pad_x * 2.0, display_size.y + pad_y * 2.0);
+            let (content_rect, resp) =
+                ui.allocate_exact_size(content_size, egui::Sense::click_and_drag());
+
+            let img_rect = egui::Rect::from_min_size(
+                content_rect.min + egui::vec2(pad_x, pad_y),
+                display_size,
+            );
+
+            if let Some((ref raw_tex, _)) = raw_compare_tex {
+                let split_x = img_rect.left() + img_rect.width() * app.compare_split.clamp(0.05, 0.95);
+                let left_clip = egui::Rect::from_min_max(
+                    img_rect.min,
+                    egui::pos2(split_x, img_rect.bottom()),
                 );
-                egui::Image::new((tex.id(), display_size)).paint_at(ui, img_rect);
-                ui.painter().rect_stroke(
+                let right_clip = egui::Rect::from_min_max(
+                    egui::pos2(split_x, img_rect.top()),
+                    img_rect.max,
+                );
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().with_clip_rect(left_clip).image(
+                    raw_tex.id(),
                     img_rect,
-                    0.0,
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)),
-                    egui::StrokeKind::Outside,
+                    uv,
+                    egui::Color32::WHITE,
                 );
+                ui.painter().with_clip_rect(right_clip).image(
+                    tex.id(),
+                    img_rect,
+                    uv,
+                    egui::Color32::WHITE,
+                );
+                handle_compare_divider(app, ui, img_rect, split_x);
+            } else {
+                egui::Image::new((tex.id(), display_size)).paint_at(ui, img_rect);
+                if peek_original {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            img_rect.min + egui::vec2(8.0, 8.0),
+                            egui::vec2(170.0, 22.0),
+                        ),
+                        4.0,
+                        egui::Color32::from_black_alpha(180),
+                    );
+                    ui.painter().text(
+                        img_rect.min + egui::vec2(16.0, 19.0),
+                        egui::Align2::LEFT_CENTER,
+                        "Original (Hold Space)",
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
+                } else if show_live_overlay {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            img_rect.min + egui::vec2(8.0, 8.0),
+                            egui::vec2(150.0, 22.0),
+                        ),
+                        4.0,
+                        egui::Color32::from_black_alpha(180),
+                    );
+                    ui.painter().text(
+                        img_rect.min + egui::vec2(16.0, 19.0),
+                        egui::Align2::LEFT_CENTER,
+                        "Live Scan Preview",
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
 
-                if app.crop_mode {
-                    handle_interactive_crop(app, ui, page_idx, img_rect);
-                } else if app.dewarp_mode {
-                    handle_interactive_dewarp(app, ui, page_idx, img_rect);
-                } else if app.annotation_tool != AnnotationTool::None {
-                    handle_interactive_annotation(app, ui, page_idx, img_rect);
-                } else {
-                    let is_pannable = display_size.x > avail.x || display_size.y > avail.y;
-                    if is_pannable {
-                        if resp.dragged() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                            ui.scroll_with_delta(resp.drag_delta());
-                        } else if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                        }
-                    }
+            ui.painter().rect_stroke(
+                img_rect,
+                0.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)),
+                egui::StrokeKind::Outside,
+            );
 
-                    if app.show_ocr_overlay {
-                        render_ocr_overlay(app, ui, page_idx, img_rect);
+            // Middle-mouse drag pans the canvas regardless of active editing tool
+            let middle_pan = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+            if middle_pan && resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.scroll_with_delta(resp.drag_delta());
+            } else if show_live_overlay || peek_original || app.compare_mode {
+                let is_pannable = display_size.x > avail.x || display_size.y > avail.y;
+                if is_pannable && resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ui.scroll_with_delta(resp.drag_delta());
+                }
+            } else if app.crop_mode {
+                handle_interactive_crop(app, ui, page_idx, img_rect);
+            } else if app.dewarp_mode {
+                handle_interactive_dewarp(app, ui, page_idx, img_rect);
+            } else if app.book_split_mode {
+                handle_interactive_book_split(app, ui, img_rect);
+            } else if app.annotation_tool != AnnotationTool::None {
+                handle_interactive_annotation(app, ui, page_idx, img_rect);
+            } else {
+                let is_pannable = display_size.x > avail.x || display_size.y > avail.y;
+                if is_pannable {
+                    if resp.dragged() && app.placing_stamp.is_none() && app.dragging_stamp.is_none()
+                    {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        ui.scroll_with_delta(resp.drag_delta());
+                    } else if resp.hovered() && app.placing_stamp.is_none() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                     }
                 }
-            });
+
+                handle_interactive_stamps(app, ui, page_idx, img_rect);
+
+                if app.show_ocr_overlay {
+                    render_ocr_overlay(app, ui, page_idx, img_rect);
+                }
+            }
+        });
     });
 }
 
@@ -747,6 +994,20 @@ fn render_ocr_search_bar(app: &mut ScannerApp, ui: &mut egui::Ui) {
                 ui.colored_label(egui::Color32::from_rgb(246, 97, 81), "0 matches");
             } else {
                 ui.small(format!("Match {} of {total}", app.search_match_idx + 1));
+                let redact_btn = egui::Button::new(
+                    egui::RichText::new("Redact All").color(egui::Color32::WHITE),
+                )
+                .small()
+                .fill(egui::Color32::from_rgb(36, 36, 36));
+                if ui
+                    .add(redact_btn)
+                    .on_hover_text(
+                        "Add black redaction boxes over all matched OCR text across all pages",
+                    )
+                    .clicked()
+                {
+                    app.redact_all_search_matches();
+                }
             }
             if ui.small_button("Close").clicked() {
                 close_req = true;
@@ -1063,5 +1324,268 @@ fn render_ocr_overlay(
         app.selected_ocr_block = Some(idx);
         let preview: String = text.chars().take(40).collect();
         app.status_message = format!("Selected block #{}: \"{preview}\"", idx + 1);
+    }
+}
+
+fn handle_compare_divider(
+    app: &mut ScannerApp,
+    ui: &mut egui::Ui,
+    img_rect: egui::Rect,
+    split_x: f32,
+) {
+    let accent = accent_color(app.dark_mode);
+    let painter = ui.painter();
+    painter.line_segment(
+        [
+            egui::pos2(split_x, img_rect.top()),
+            egui::pos2(split_x, img_rect.bottom()),
+        ],
+        egui::Stroke::new(2.0_f32, accent),
+    );
+    let knob = egui::pos2(split_x, img_rect.center().y);
+    painter.circle(
+        knob,
+        11.0,
+        accent,
+        egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+    );
+    painter.text(
+        knob,
+        egui::Align2::CENTER_CENTER,
+        "◀▶",
+        egui::FontId::proportional(10.0),
+        egui::Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2(img_rect.left() + 10.0, img_rect.top() + 10.0),
+        egui::Align2::LEFT_TOP,
+        "Before",
+        egui::FontId::proportional(12.0),
+        egui::Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2(img_rect.right() - 10.0, img_rect.top() + 10.0),
+        egui::Align2::RIGHT_TOP,
+        "After",
+        egui::FontId::proportional(12.0),
+        egui::Color32::WHITE,
+    );
+
+    let handle_rect = egui::Rect::from_center_size(knob, egui::vec2(32.0, img_rect.height()));
+    let resp = ui.interact(
+        handle_rect,
+        ui.make_persistent_id("compare_split_drag"),
+        egui::Sense::drag(),
+    );
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            app.compare_split =
+                ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.05, 0.95);
+        }
+    }
+}
+
+fn handle_interactive_book_split(app: &mut ScannerApp, ui: &mut egui::Ui, img_rect: egui::Rect) {
+    let ratio = app.book_split_ratio.clamp(0.15, 0.85);
+    let split_x = img_rect.left() + img_rect.width() * ratio;
+    let accent = egui::Color32::from_rgb(245, 194, 17);
+    let painter = ui.painter();
+
+    painter.rect_filled(
+        egui::Rect::from_min_max(img_rect.min, egui::pos2(split_x, img_rect.bottom())),
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(53, 132, 228, 24),
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(split_x, img_rect.top()), img_rect.max),
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(46, 194, 126, 24),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(split_x, img_rect.top()),
+            egui::pos2(split_x, img_rect.bottom()),
+        ],
+        egui::Stroke::new(2.5_f32, accent),
+    );
+    let knob = egui::pos2(split_x, img_rect.center().y);
+    painter.circle(
+        knob,
+        11.0,
+        accent,
+        egui::Stroke::new(2.0_f32, egui::Color32::BLACK),
+    );
+    painter.text(
+        knob,
+        egui::Align2::CENTER_CENTER,
+        "◀▶",
+        egui::FontId::proportional(10.0),
+        egui::Color32::BLACK,
+    );
+    painter.text(
+        egui::pos2((img_rect.left() + split_x) * 0.5, img_rect.top() + 14.0),
+        egui::Align2::CENTER_TOP,
+        "Left Page",
+        egui::FontId::proportional(14.0),
+        egui::Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2((split_x + img_rect.right()) * 0.5, img_rect.top() + 14.0),
+        egui::Align2::CENTER_TOP,
+        "Right Page",
+        egui::FontId::proportional(14.0),
+        egui::Color32::WHITE,
+    );
+
+    let drag_rect = egui::Rect::from_center_size(knob, egui::vec2(36.0, img_rect.height()));
+    let resp = ui.interact(
+        drag_rect,
+        ui.make_persistent_id("book_split_drag"),
+        egui::Sense::drag(),
+    );
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            app.book_split_ratio =
+                ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.15, 0.85);
+        }
+    }
+}
+
+fn handle_interactive_stamps(
+    app: &mut ScannerApp,
+    ui: &mut egui::Ui,
+    page_idx: usize,
+    img_rect: egui::Rect,
+) {
+    let w = img_rect.width().max(1.0);
+    let h = img_rect.height().max(1.0);
+
+    if let Some(kind) = app.placing_stamp.clone() {
+        let place_resp = ui.interact(
+            img_rect,
+            ui.make_persistent_id("stamp_place_click"),
+            egui::Sense::click(),
+        );
+        if place_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if place_resp.clicked() {
+            if let Some(pos) = place_resp.interact_pointer_pos() {
+                let nx = ((pos.x - img_rect.left()) / w).clamp(0.0, 1.0);
+                let ny = ((pos.y - img_rect.top()) / h).clamp(0.0, 1.0);
+                app.placing_stamp = None;
+                app.place_stamp_on_page(page_idx, nx, ny, kind);
+            }
+        }
+        return;
+    }
+
+    let stamps = app
+        .session
+        .pages()
+        .get(page_idx)
+        .map(|p| p.transforms.stamps.clone())
+        .unwrap_or_default();
+    if stamps.is_empty() {
+        return;
+    }
+
+    let mut moved_id: Option<(String, f32, f32, f32, f32)> = None;
+    let mut finish_drag = false;
+
+    for stamp in stamps {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(img_rect.left() + stamp.x * w, img_rect.top() + stamp.y * h),
+            egui::vec2((stamp.w * w).max(16.0), (stamp.h * h).max(12.0)),
+        );
+        let is_sel = app.selected_stamp_id.as_deref() == Some(&stamp.id);
+
+        let body_resp = ui.interact(
+            rect,
+            ui.make_persistent_id(("stamp_body", page_idx, &stamp.id)),
+            egui::Sense::click_and_drag(),
+        );
+        let resize_rect = egui::Rect::from_center_size(rect.right_bottom(), egui::vec2(14.0, 14.0));
+        let resize_resp = ui.interact(
+            resize_rect,
+            ui.make_persistent_id(("stamp_resize", page_idx, &stamp.id)),
+            egui::Sense::drag(),
+        );
+
+        if is_sel || body_resp.hovered() || resize_resp.hovered() {
+            let accent = accent_color(app.dark_mode);
+            ui.painter().rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.5_f32, accent),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().circle(
+                rect.right_bottom(),
+                5.0,
+                egui::Color32::WHITE,
+                egui::Stroke::new(1.8_f32, accent),
+            );
+        }
+
+        if body_resp.clicked() || body_resp.drag_started() || resize_resp.drag_started() {
+            app.selected_stamp_id = Some(stamp.id.clone());
+        }
+        if body_resp.drag_started() {
+            app.session.record_undo_point();
+            app.dragging_stamp = Some((stamp.id.clone(), false));
+        }
+        if resize_resp.drag_started() {
+            app.session.record_undo_point();
+            app.dragging_stamp = Some((stamp.id.clone(), true));
+        }
+
+        if resize_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+            let d = resize_resp.drag_delta();
+            moved_id = Some((
+                stamp.id.clone(),
+                stamp.x,
+                stamp.y,
+                (stamp.w + d.x / w).clamp(0.05, 0.90),
+                (stamp.h + d.y / h).clamp(0.03, 0.60),
+            ));
+        } else if body_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let d = body_resp.drag_delta();
+            moved_id = Some((
+                stamp.id.clone(),
+                (stamp.x + d.x / w).clamp(0.0, (1.0 - stamp.w).max(0.0)),
+                (stamp.y + d.y / h).clamp(0.0, (1.0 - stamp.h).max(0.0)),
+                stamp.w,
+                stamp.h,
+            ));
+        }
+
+        if body_resp.drag_stopped() || resize_resp.drag_stopped() {
+            finish_drag = true;
+        }
+    }
+
+    if let Some((sid, x, y, sw, sh)) = moved_id {
+        if let Some(p) = app.session.pages_mut().get_mut(page_idx) {
+            if let Some(st) = p.transforms.stamps.iter_mut().find(|s| s.id == sid) {
+                st.x = x;
+                st.y = y;
+                st.w = sw;
+                st.h = sh;
+            }
+        }
+    }
+    if finish_drag {
+        app.dragging_stamp = None;
+        let _ = app.session.save_manifest();
+        app.invalidate_ocr();
     }
 }

@@ -33,7 +33,7 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
                     match app.inspector_tab {
-                        InspectorTab::Enhance => render_enhance_tab(app, ui),
+                        InspectorTab::Enhance => render_enhance_tab(app, ctx, ui),
                         InspectorTab::Export => render_export_tab(app, ctx, ui),
                         InspectorTab::Ocr => render_ocr_tab(app, ctx, ui),
                     }
@@ -41,7 +41,7 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
         });
 }
 
-fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
+fn render_enhance_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     let Some(page_idx) = app.selected_page else {
         ui.label("Select a page to adjust deskew, brightness, contrast, crop, or color filter.");
         return;
@@ -64,6 +64,19 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
         }
         ui.toggle_value(&mut app.crop_mode, "Drag Crop");
         ui.toggle_value(&mut app.dewarp_mode, "Dewarp");
+        if ui
+            .add_enabled(!app.is_busy(), egui::Button::new("Save to Images"))
+            .on_hover_text(format!(
+                "Save edited page to {}",
+                app.images_folder.display()
+            ))
+            .clicked()
+        {
+            app.save_current_to_images_folder(ctx, None);
+        }
+        if ui.small_button("Folder Settings...").clicked() {
+            app.show_settings_dialog = true;
+        }
     });
     ui.add_space(6.0);
 
@@ -269,8 +282,41 @@ fn render_enhance_tab(app: &mut ScannerApp, ui: &mut egui::Ui) {
             }
         }
 
+        ui.add_space(6.0);
+        ui.heading(format!(
+            "Stamps & Signatures ({})",
+            page.transforms.stamps.len()
+        ));
+        let mut remove_stamp: Option<usize> = None;
+        for (si, stamp) in page.transforms.stamps.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let lbl = match &stamp.kind {
+                    scanner_core::StampKind::Image { .. } => "Signature".to_string(),
+                    scanner_core::StampKind::Text { text, .. } => format!("Stamp \"{text}\""),
+                };
+                ui.small(format!("#{} {lbl}", si + 1));
+                if ui.small_button("×").clicked() {
+                    remove_stamp = Some(si);
+                }
+            });
+            let op_resp = ui.add(egui::Slider::new(&mut stamp.opacity, 0.2..=1.0).text("Opacity"));
+            any_slider_dragging |= op_resp.dragged();
+            any_slider_stopped |= op_resp.drag_stopped();
+            if op_resp.changed() && !op_resp.dragged() {
+                discrete_changed = true;
+            }
+            record_undo_on_release |= op_resp.drag_started();
+        }
+        if let Some(si) = remove_stamp {
+            page.transforms.stamps.remove(si);
+            discrete_changed = true;
+        }
+
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
+            if ui.button("Add Signature / Stamp...").clicked() {
+                app.show_signature_dialog = true;
+            }
             if ui.button("Reset Page").clicked() {
                 reset_page = true;
             }
@@ -412,6 +458,20 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
             .clicked()
         {
             app.export_pdf_dialog(ctx, false);
+        }
+
+        if ui
+            .add_enabled(
+                !app.session.is_empty() && !app.is_busy(),
+                egui::Button::new("Save to Documents"),
+            )
+            .on_hover_text(format!(
+                "Save PDF immediately to {}",
+                app.documents_folder.display()
+            ))
+            .clicked()
+        {
+            app.save_current_to_documents_folder(ctx);
         }
 
         if ui
@@ -593,15 +653,33 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
         );
     });
 
-    if ui
-        .add_enabled(
-            !app.session.is_empty() && !app.is_busy(),
-            egui::Button::new("Export Image(s)..."),
-        )
-        .clicked()
-    {
-        app.export_images_dialog(ctx);
-    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !app.session.is_empty() && !app.is_busy(),
+                egui::Button::new("Export Image(s)..."),
+            )
+            .clicked()
+        {
+            app.export_images_dialog(ctx);
+        }
+        if ui
+            .add_enabled(
+                !app.session.is_empty() && !app.is_busy(),
+                egui::Button::new("Save to Images"),
+            )
+            .on_hover_text(format!(
+                "Save selected page immediately to {}",
+                app.images_folder.display()
+            ))
+            .clicked()
+        {
+            app.save_current_to_images_folder(ctx, None);
+        }
+        if ui.small_button("Folder Settings...").clicked() {
+            app.show_settings_dialog = true;
+        }
+    });
 }
 
 fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -883,10 +961,35 @@ fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) 
             {
                 app.export_pdf_dialog(ctx, true);
             }
+            if ui
+                .add_enabled(
+                    !app.session.is_empty() && !app.is_busy(),
+                    egui::Button::new("Save to Documents"),
+                )
+                .on_hover_text(format!(
+                    "Save searchable PDF to {}",
+                    app.documents_folder.display()
+                ))
+                .clicked()
+            {
+                app.save_current_to_documents_folder(ctx);
+            }
+            if ui.small_button("Folder Settings...").clicked() {
+                app.show_settings_dialog = true;
+            }
             ui.checkbox(&mut app.show_ocr_overlay, "Show OCR Boxes");
             if ui.small_button("Find (Ctrl+F)").clicked() {
                 app.show_search_bar = true;
                 app.show_ocr_overlay = true;
+            }
+            if ui
+                .small_button("Auto-Redact PII")
+                .on_hover_text(
+                    "Detect emails, phone numbers, SSNs, and card numbers in OCR text and add black redaction boxes",
+                )
+                .clicked()
+            {
+                app.auto_redact_pii();
             }
         });
 

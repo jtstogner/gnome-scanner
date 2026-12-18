@@ -12,6 +12,41 @@ from .bbox import markdown_to_plain_text, normalize_bbox
 from .protocol import OcrPage, OcrResult, OcrTextBlock, WorkerStatus
 
 ProgressCallback = Callable[[int, int, str], None]
+_CONVERTER_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def get_cached_converter(
+    engine: str = "auto",
+    languages: list[str] | None = None,
+    force_full_page_ocr: bool = True,
+    confidence_threshold: float = 0.5,
+    det_box_thresh: float = 0.5,
+    ocr_scale: float = 3.0,
+) -> Any:
+    """Returns a cached `DocumentConverter` so warm worker requests skip model reload."""
+    langs = tuple(lang.strip() for lang in (languages or ["en"]) if lang.strip()) or ("en",)
+    key = (
+        engine.strip().lower(),
+        langs,
+        bool(force_full_page_ocr),
+        round(float(confidence_threshold), 3),
+        round(float(det_box_thresh), 3),
+        round(float(ocr_scale), 2),
+    )
+    if key in _CONVERTER_CACHE:
+        return _CONVERTER_CACHE[key]
+    if len(_CONVERTER_CACHE) >= 2:
+        _CONVERTER_CACHE.clear()
+    converter = build_converter(
+        engine=engine,
+        languages=list(langs),
+        force_full_page_ocr=force_full_page_ocr,
+        confidence_threshold=confidence_threshold,
+        det_box_thresh=det_box_thresh,
+        ocr_scale=ocr_scale,
+    )
+    _CONVERTER_CACHE[key] = converter
+    return converter
 
 
 def check_environment() -> WorkerStatus:
@@ -392,6 +427,7 @@ def run_docling_ocr(
     ocr_scale: float = 3.0,
     progress_cb: ProgressCallback | None = None,
     converter_factory: Callable[..., Any] | None = None,
+    use_cache: bool = False,
 ) -> OcrResult:
     """Runs Docling OCR across all page images and aggregates structured outputs."""
     if not image_paths:
@@ -407,7 +443,8 @@ def run_docling_ocr(
 
     factory = converter_factory or build_converter
     if factory is build_converter:
-        converter = build_converter(
+        loader = get_cached_converter if use_cache else build_converter
+        converter = loader(
             engine=engine,
             languages=languages,
             force_full_page_ocr=force_full_page_ocr,

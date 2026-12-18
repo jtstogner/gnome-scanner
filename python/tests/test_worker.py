@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from docling_worker.bbox import markdown_to_plain_text, normalize_bbox
-from docling_worker.cli import main
+from docling_worker.cli import main, serve_loop
 from docling_worker.docx_export import markdown_to_docx
-from docling_worker.engine import run_docling_ocr
+from docling_worker.engine import _CONVERTER_CACHE, run_docling_ocr
 
 
 @dataclass
@@ -363,6 +363,55 @@ class EngineAndCliTests(unittest.TestCase):
                 sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
                 self.assertIn("North", sheet_xml)
                 self.assertIn("24.1", sheet_xml)
+
+    def test_serve_loop_reuses_converter_cache_and_handles_errors(self) -> None:
+        from unittest.mock import patch
+
+        build_calls = 0
+
+        def fake_build(**kwargs):
+            nonlocal build_calls
+            build_calls += 1
+            return _FakeConverter(
+                {
+                    "scan.png": _FakeDocument(
+                        markdown="Cached hello",
+                        items=[
+                            _FakeItem(
+                                "Cached hello",
+                                [_FakeProv(1, _FakeBBox(10, 10, 90, 40))],
+                            )
+                        ],
+                        width=200,
+                        height=200,
+                    )
+                }
+            )
+
+        _CONVERTER_CACHE.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "scan.png"
+            img.write_bytes(b"png")
+            req1 = json.dumps({"images": [str(img)], "engine": "auto", "languages": ["en"]})
+            req2 = json.dumps({"images": [], "engine": "auto"})
+            req3 = json.dumps({"images": [str(img)], "engine": "auto", "languages": ["en"]})
+            shutdown = json.dumps({"command": "shutdown"})
+            in_stream = io.StringIO(f"{req1}\n{req2}\n{req3}\n{shutdown}\n")
+            out_stream = io.StringIO()
+
+            with patch("docling_worker.engine.build_converter", side_effect=fake_build):
+                code = serve_loop(in_stream, out_stream)
+
+        _CONVERTER_CACHE.clear()
+        self.assertEqual(code, 0)
+        self.assertEqual(build_calls, 1)
+        events = [json.loads(line) for line in out_stream.getvalue().splitlines() if line.strip()]
+        self.assertEqual(events[0]["event"], "ready")
+        results = [e for e in events if e["event"] == "result"]
+        errors = [e for e in events if e["event"] == "error"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Cached hello", results[1]["data"]["markdown"])
 
 
 if __name__ == "__main__":
