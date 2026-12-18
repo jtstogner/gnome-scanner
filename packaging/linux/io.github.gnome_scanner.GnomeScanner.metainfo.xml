@@ -22,6 +22,11 @@
   <url type="homepage">https://github.com/gnome-scanner/gnome-scanner</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.4" date="2026-12-18">
+      <description>
+        <p>Background scanner discovery on every launch with non-blocking progress bars, multi-backend scanner deduplication with an All drivers toggle, accurate scanimage -A capability querying, automatic sane-airscan slot retries, and high-DPI timeout and decode limit fixes for 1200 DPI scanning.</p>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-12-15">
       <description>
         <p>Patch version bump to verify in-app automatic package download and installation from GitHub Releases.</p>
