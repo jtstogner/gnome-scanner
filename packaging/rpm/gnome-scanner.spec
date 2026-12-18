@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           gnome-scanner
-Version:        %{?_version}%{!?_version:0.2.0}
+Version:        %{?_version}%{!?_version:0.2.1}
 Release:        1%{?dist}
 Summary:        Linux document scanner with PDF, image, and Docling OCR export
 
@@ -50,6 +50,9 @@ install -m 0644 share/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeSc
 %{_datadir}/icons/hicolor/256x256/apps/io.github.gnome_scanner.GnomeScanner.png
 
 %changelog
+* Fri Dec 18 2026 gnome-scanner contributors <maintainers@gnome-scanner.local> - 0.2.1-1
+- Fix post-update restart executable resolution for Linux (deleted) and package-manager temp paths, plus Flatpak host relaunch
+
 * Fri Dec 18 2026 gnome-scanner contributors <maintainers@gnome-scanner.local> - 0.2.0-1
 - Direct libsane backend with clean stdout, Scan Image/Document workflows, fast cached startup, progressive live preview, background decoding, parallel rendering, warm Docling OCR worker, Before/After compare, cursor-centered zoom, sidebar multi-select, Book Split, Auto-PII/Redact All, Signature & Date Stamp, shortcuts dialog, and .gscan session bundles
 

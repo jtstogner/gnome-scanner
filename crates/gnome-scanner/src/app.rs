@@ -12,14 +12,15 @@ use scanner_core::{
     export_searchable_pdf, export_tables_csv, export_tables_xlsx, export_to_watch_folder,
     find_pii_blocks, generate_thumbnail, has_auto_installer, infer_smart_metadata_from_ocr,
     list_devices, list_printers, load_settings, open_image, print_pdf,
-    probe_capabilities_for_source, rasterize_signature_strokes, run_ocr_cancellable,
-    run_setup_ocr_script, save_settings, scan_adf_batch_with_decoded, scan_single_with_decoded,
-    shutdown_warm_ocr_worker, suggest_export_filename, today_date_string, unique_path_in_dir,
-    upload_to_paperless_ngx, AnnotationKind, AppSettings, ColorFilter, ContentPatch,
-    DocumentSession, ImageExportFormat, OcrEngine, OcrRequestOptions, OcrResult, PageAnnotation,
-    PageStamp, PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage, Rotation,
-    ScanJobConfig, ScanPreset, ScanRegionMm, ScannerCapabilities, ScannerDevice, ScannerError,
-    StampKind, UpdateCheckResult, UpdateInstallOutcome, WorkerStatus, CURRENT_VERSION,
+    probe_capabilities_for_source, rasterize_signature_strokes, relaunch_updated_executable,
+    run_ocr_cancellable, run_setup_ocr_script, save_settings, scan_adf_batch_with_decoded,
+    scan_single_with_decoded, shutdown_warm_ocr_worker, suggest_export_filename, today_date_string,
+    unique_path_in_dir, upload_to_paperless_ngx, AnnotationKind, AppSettings, ColorFilter,
+    ContentPatch, DocumentSession, ImageExportFormat, OcrEngine, OcrRequestOptions, OcrResult,
+    PageAnnotation, PageStamp, PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage,
+    Rotation, ScanJobConfig, ScanPreset, ScanRegionMm, ScannerCapabilities, ScannerDevice,
+    ScannerError, StampKind, UpdateCheckResult, UpdateInstallOutcome, WorkerStatus,
+    CURRENT_VERSION,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -837,13 +838,10 @@ impl ScannerApp {
         else {
             return;
         };
-        match std::process::Command::new(&exe).spawn() {
-            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        match relaunch_updated_executable(&exe) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Err(err) => {
-                self.error_banner = Some(format!(
-                    "Updated binary saved, but failed to relaunch '{}': {err}",
-                    exe.display()
-                ));
+                self.error_banner = Some(err.to_string());
             }
         }
     }

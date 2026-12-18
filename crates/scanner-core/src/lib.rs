@@ -55,7 +55,8 @@ pub use updater::{
     atomic_replace_executable, available_package_managers, build_package_install_plan,
     check_for_updates, compute_file_sha256, detect_install_method, download_and_apply_update,
     download_and_apply_update_with_installer, fetch_latest_release, has_auto_installer,
-    is_newer_version, parse_sha256_sums, parse_version, select_release_asset, target_github_repo,
+    is_newer_version, parse_sha256_sums, parse_version, relaunch_updated_executable,
+    resolve_restart_executable, select_release_asset, strip_deleted_exe_suffix, target_github_repo,
     verify_file_checksum, InstallMethod, PackageInstallPlan, ReleaseAsset, ReleaseInfo,
     UpdateCheckResult, UpdateInstallOutcome, CURRENT_VERSION, DEFAULT_GITHUB_REPO,
 };

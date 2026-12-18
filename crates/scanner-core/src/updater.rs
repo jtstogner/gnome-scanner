@@ -123,6 +123,95 @@ fn is_dir_writable(dir: &Path) -> bool {
     tempfile::NamedTempFile::new_in(dir).is_ok()
 }
 
+/// Cleans Linux `/proc/self/exe` suffixes left after an in-place binary or package upgrade
+/// (e.g. `/usr/bin/gnome-scanner (deleted)` or `/usr/bin/gnome-scanner.dpkg-tmp (deleted)`).
+pub fn strip_deleted_exe_suffix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let Some(without_deleted) = raw.strip_suffix(" (deleted)") else {
+        return path.to_path_buf();
+    };
+    let cleaned = without_deleted
+        .strip_suffix(".dpkg-tmp")
+        .or_else(|| without_deleted.strip_suffix(".dpkg-new"))
+        .or_else(|| without_deleted.strip_suffix(".dpkg-old"))
+        .or_else(|| without_deleted.strip_suffix(".rpmnew"))
+        .unwrap_or(without_deleted);
+    PathBuf::from(cleaned)
+}
+
+/// Resolves an existing executable path to relaunch after an update replaces the running binary.
+pub fn resolve_restart_executable(
+    preferred: Option<&Path>,
+    method: InstallMethod,
+) -> Option<PathBuf> {
+    if method == InstallMethod::AppImage {
+        if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+            if appimage.is_file() {
+                return Some(appimage);
+            }
+        }
+        return preferred
+            .map(strip_deleted_exe_suffix)
+            .filter(|p| p.is_file());
+    }
+
+    if let Some(cleaned) = preferred.map(strip_deleted_exe_suffix) {
+        if cleaned.is_file() {
+            return Some(cleaned);
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        let cleaned = strip_deleted_exe_suffix(&cur);
+        if cleaned.is_file() {
+            return Some(cleaned);
+        }
+    }
+    if let Some(found) = find_in_path("gnome-scanner") {
+        if found.is_file() {
+            return Some(found);
+        }
+    }
+    for candidate in ["/usr/bin/gnome-scanner", "/usr/local/bin/gnome-scanner"] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Spawns the newly installed `gnome-scanner` executable (or Flatpak app on host).
+pub fn relaunch_updated_executable(restart_executable: &Path) -> Result<()> {
+    let in_flatpak =
+        std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists();
+    if in_flatpak {
+        if let Some(spawn) = find_in_path("flatpak-spawn") {
+            return Command::new(spawn)
+                .args([
+                    "--host",
+                    "flatpak",
+                    "run",
+                    "io.github.gnome_scanner.GnomeScanner",
+                ])
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| {
+                    ScannerError::UpdateFailed(format!("Failed to relaunch Flatpak app: {err}"))
+                });
+        }
+    }
+
+    let method = detect_install_method();
+    let exe = resolve_restart_executable(Some(restart_executable), method)
+        .unwrap_or_else(|| strip_deleted_exe_suffix(restart_executable));
+    Command::new(&exe).spawn().map(|_| ()).map_err(|err| {
+        ScannerError::UpdateFailed(format!(
+            "Updated binary saved, but failed to relaunch '{}': {err}",
+            exe.display()
+        ))
+    })
+}
+
 /// Infers how this executable was installed so updates pick the matching GitHub Release artifact.
 pub fn detect_install_method() -> InstallMethod {
     if std::env::var_os("APPIMAGE").is_some() {
@@ -132,7 +221,7 @@ pub fn detect_install_method() -> InstallMethod {
         return InstallMethod::Flatpak;
     }
 
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe().map(|p| strip_deleted_exe_suffix(&p)) {
         if let Some(parent) = exe.parent() {
             if is_dir_writable(parent) {
                 return InstallMethod::StandaloneBinary;
@@ -908,6 +997,10 @@ pub fn download_and_apply_update_with_installer(
         }
     }
 
+    let pre_update_exe = std::env::current_exe()
+        .ok()
+        .map(|p| strip_deleted_exe_suffix(&p));
+
     match check.install_method {
         InstallMethod::AppImage => {
             let appimage_path =
@@ -935,9 +1028,15 @@ pub fn download_and_apply_update_with_installer(
             })
         }
         InstallMethod::StandaloneBinary => {
-            let target_exe = std::env::current_exe().map_err(|e| {
-                ScannerError::UpdateFailed(format!("Cannot locate current executable: {e}"))
-            })?;
+            let target_exe = pre_update_exe
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| strip_deleted_exe_suffix(&p))
+                })
+                .ok_or_else(|| {
+                    ScannerError::UpdateFailed("Cannot locate current executable".to_string())
+                })?;
             on_progress(&format!("Updating binary at {}...", target_exe.display()));
 
             if asset.name.to_ascii_lowercase().ends_with(".tar.gz") {
@@ -1060,7 +1159,8 @@ pub fn download_and_apply_update_with_installer(
                 };
 
                 if status.success() {
-                    let exe_path = std::env::current_exe().ok();
+                    let exe_path =
+                        resolve_restart_executable(pre_update_exe.as_deref(), check.install_method);
                     return Ok(UpdateInstallOutcome {
                         version: check.latest.version.clone(),
                         installed_in_place: true,
@@ -1405,5 +1505,38 @@ mod tests {
             true,
         )
         .is_none());
+    }
+
+    #[test]
+    fn strips_deleted_and_pkg_temp_suffixes_and_resolves_restart_exe() {
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/bin/gnome-scanner (deleted)")),
+            PathBuf::from("/usr/bin/gnome-scanner")
+        );
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/bin/gnome-scanner.dpkg-tmp (deleted)")),
+            PathBuf::from("/usr/bin/gnome-scanner")
+        );
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/bin/gnome-scanner.dpkg-new (deleted)")),
+            PathBuf::from("/usr/bin/gnome-scanner")
+        );
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/bin/gnome-scanner.rpmnew (deleted)")),
+            PathBuf::from("/usr/bin/gnome-scanner")
+        );
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/local/bin/gnome-scanner")),
+            PathBuf::from("/usr/local/bin/gnome-scanner")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_exe = dir.path().join("gnome-scanner");
+        fs::write(&real_exe, b"bin").unwrap();
+        let deleted_path = PathBuf::from(format!("{} (deleted)", real_exe.display()));
+        assert_eq!(
+            resolve_restart_executable(Some(&deleted_path), InstallMethod::DebianPackage),
+            Some(real_exe)
+        );
     }
 }

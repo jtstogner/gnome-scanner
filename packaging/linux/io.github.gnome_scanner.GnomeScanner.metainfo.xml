@@ -22,6 +22,11 @@
   <url type="homepage">https://github.com/gnome-scanner/gnome-scanner</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.2.1" date="2026-12-18">
+      <description>
+        <p>Fixed post-update restart failures caused by Linux /proc/self/exe returning (deleted) or package-manager temp suffixes after replacing the running binary, and added host Flatpak relaunch support.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-18">
       <description>
         <p>Direct libsane FFI backend with live chunk-level scan progress and clean CLI stdout, dedicated Scan Image and Scan Document workflows with configured auto-save folders, fast cached-scanner startup, progressive live scan previews with zero re-decode, background thumbnail and preview decoding, parallel multi-page rendering, persistent warm Docling OCR worker, Before/After comparison and Hold-Space peek, cursor-centered Ctrl+Scroll zoom and Fit Width, middle-click panning, sidebar multi-select and drag reordering, Book/Two-Up page split, Redact All and Auto-Redact PII, Signature &amp; Date Stamp tool, compact Options/Session menus with Shortcuts dialog, and .gscan work session save/reopen bundles.</p>
