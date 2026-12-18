@@ -19,8 +19,8 @@ pub use imaging::{
     apply_annotations, apply_bleed_through, apply_content_patches, apply_despeckle,
     apply_perspective_dewarp, apply_rotation_and_deskew, apply_transforms, detect_auto_crop,
     estimate_skew_angle, export_image, generate_thumbnail, is_blank_page, non_white_ink_ratio,
-    rotate_arbitrary, AnnotationKind, ColorFilter, ContentPatch, CropRect, ImageExportFormat,
-    PageAnnotation, PageTransforms, PerspectiveQuad, Rotation,
+    open_image, rotate_arbitrary, AnnotationKind, ColorFilter, ContentPatch, CropRect,
+    ImageExportFormat, PageAnnotation, PageTransforms, PerspectiveQuad, Rotation,
 };
 pub use integrations::{
     compose_email_with_attachment, export_to_watch_folder, list_printers,
@@ -38,10 +38,12 @@ pub use pdf_export::{
 };
 pub use pdf_import::import_pdf_pages;
 pub use scanner::{
-    build_scan_args, list_devices, parse_capabilities, parse_device_list, parse_scanimage_progress,
-    probe_capabilities, scan_adf_batch, scan_adf_batch_cancellable, scan_adf_batch_with_progress,
-    scan_single, scan_single_cancellable, scan_single_with_progress, ScanJobConfig, ScanProgress,
-    ScanRegionMm, ScannerCapabilities, ScannerDevice,
+    airscan_slot_alternates, backend_priority, build_scan_args, deduplicate_devices,
+    device_identity_key, list_devices, parse_capabilities, parse_device_list,
+    parse_scanimage_progress, probe_capabilities, probe_capabilities_for_source, scan_adf_batch,
+    scan_adf_batch_cancellable, scan_adf_batch_with_progress, scan_single, scan_single_cancellable,
+    scan_single_with_progress, ScanJobConfig, ScanProgress, ScanRegionMm, ScannerCapabilities,
+    ScannerDevice,
 };
 pub use updater::{
     atomic_replace_executable, available_package_managers, build_package_install_plan,

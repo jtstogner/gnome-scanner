@@ -7,6 +7,16 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
+/// Opens an image file with a raised 2 GiB decode allocation limit so full-page high-DPI
+/// (e.g. 1200 DPI) scans decode reliably without hitting `image`'s default 512 MiB cap.
+pub fn open_image(path: &Path) -> image::ImageResult<DynamicImage> {
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(2 * 1024 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode()
+}
+
 /// Clockwise rotation in 90-degree increments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Rotation {

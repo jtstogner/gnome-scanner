@@ -8,11 +8,12 @@ mod ui_sidebar;
 use app::ScannerApp;
 use clap::{Parser, Subcommand, ValueEnum};
 use scanner_core::{
-    check_for_updates, check_worker, download_and_apply_update_with_installer,
+    check_for_updates, check_worker, deduplicate_devices, download_and_apply_update_with_installer,
     export_docx_from_markdown, export_html, export_json, export_markdown, export_pdf,
     export_plain_text, export_searchable_pdf, export_tables_csv, export_tables_xlsx,
-    infer_smart_metadata_from_ocr, list_devices, run_ocr, scan_adf_batch, scan_single, OcrEngine,
-    OcrRequestOptions, PdfExportOptions, PdfPageSize, RenderedPage, ScanJobConfig,
+    infer_smart_metadata_from_ocr, list_devices, probe_capabilities, run_ocr, scan_adf_batch,
+    scan_single, OcrEngine, OcrRequestOptions, PdfExportOptions, PdfPageSize, RenderedPage,
+    ScanJobConfig,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -55,6 +56,12 @@ enum Commands {
         /// Include v4l webcam/video devices
         #[arg(long)]
         include_video: bool,
+        /// Show all SANE driver backends separately instead of deduplicating identical physical scanners
+        #[arg(long)]
+        all_drivers: bool,
+        /// Query and display each scanner's sources, color modes, DPIs, and platen size
+        #[arg(long)]
+        capabilities: bool,
     },
     /// Scan one or more pages via SANE
     Scan {
@@ -292,16 +299,42 @@ fn run_gui() -> eframe::Result<()> {
 
 fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
-        Commands::Devices { include_video } => {
-            let devices = list_devices(include_video, Duration::from_secs(30))?;
+        Commands::Devices {
+            include_video,
+            all_drivers,
+            capabilities,
+        } => {
+            let raw_devices = list_devices(include_video, Duration::from_secs(30))?;
+            let devices = if all_drivers {
+                raw_devices
+            } else {
+                deduplicate_devices(&raw_devices)
+            };
             if devices.is_empty() {
                 println!("No SANE scanner devices found.");
             } else {
                 for dev in devices {
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        dev.name, dev.vendor, dev.model, dev.device_type
-                    );
+                    if capabilities {
+                        match probe_capabilities(&dev.name, Duration::from_secs(20)) {
+                            Ok(caps) => println!(
+                                "{}\t{}\t{}\t{}\t{}",
+                                dev.name,
+                                dev.vendor,
+                                dev.model,
+                                dev.device_type,
+                                caps.summary()
+                            ),
+                            Err(err) => println!(
+                                "{}\t{}\t{}\t{}\t[probe failed: {err}]",
+                                dev.name, dev.vendor, dev.model, dev.device_type
+                            ),
+                        }
+                    } else {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            dev.name, dev.vendor, dev.model, dev.device_type
+                        );
+                    }
                 }
             }
         }
@@ -407,7 +440,7 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                 let mut rendered = Vec::with_capacity(images.len());
                 for path in &images {
                     rendered.push(RenderedPage {
-                        image: image::open(path)?,
+                        image: scanner_core::open_image(path)?,
                         dpi,
                     });
                 }
@@ -451,7 +484,7 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
             let mut rendered = Vec::with_capacity(images.len());
             for path in &images {
                 rendered.push(RenderedPage {
-                    image: image::open(path)?,
+                    image: scanner_core::open_image(path)?,
                     dpi,
                 });
             }
@@ -509,7 +542,7 @@ fn run_cli(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
                     ) {
                         continue;
                     }
-                    let img = match image::open(&path) {
+                    let img = match scanner_core::open_image(&path) {
                         Ok(i) => i,
                         Err(e) => {
                             eprintln!("Skipping '{}': {e}", path.display());

@@ -71,6 +71,7 @@ pub struct ScannerCapabilities {
     pub flatbed_source_name: Option<String>,
     pub max_width_mm: Option<f32>,
     pub max_height_mm: Option<f32>,
+    pub supports_duplex: bool,
 }
 
 impl Default for ScannerCapabilities {
@@ -88,6 +89,7 @@ impl Default for ScannerCapabilities {
             flatbed_source_name: Some("Flatbed".to_string()),
             max_width_mm: None,
             max_height_mm: None,
+            supports_duplex: false,
         }
     }
 }
@@ -99,6 +101,29 @@ impl ScannerCapabilities {
             self.max_width_mm.unwrap_or(215.9).max(50.0),
             self.max_height_mm.unwrap_or(297.0).max(50.0),
         )
+    }
+
+    /// Returns a concise human-readable capability summary for tooltips, status bar, and CLI output.
+    pub fn summary(&self) -> String {
+        let mut sources_str = self.sources.join(", ");
+        if self.supports_duplex && !sources_str.to_ascii_lowercase().contains("duplex") {
+            sources_str.push_str(" (Duplex)");
+        }
+        let modes_str = self.modes.join(", ");
+        let dpi_str = match (self.resolutions.first(), self.resolutions.last()) {
+            (Some(lo), Some(hi)) if lo != hi => format!("{lo}-{hi} DPI"),
+            (Some(d), _) => format!("{d} DPI"),
+            (None, _) => "300 DPI".to_string(),
+        };
+        if let (Some(w), Some(h)) = (self.max_width_mm, self.max_height_mm) {
+            format!(
+                "{sources_str} · {modes_str} · {dpi_str} · {:.0}x{:.0} mm",
+                w.round(),
+                h.round()
+            )
+        } else {
+            format!("{sources_str} · {modes_str} · {dpi_str}")
+        }
     }
 }
 
@@ -306,33 +331,271 @@ fn parse_device_list_inner(
     }
 
     // Sort physical/network scanners before video devices and test backend.
-    devices.sort_by_key(|d| {
-        let priority = if d.is_video_device {
-            2
-        } else if d.name == "test" || d.name.starts_with("test:") {
-            1
-        } else {
-            0
-        };
-        (priority, d.name.clone())
-    });
+    devices.sort_by_key(|d| (backend_priority(&d.name), d.name.clone()));
 
     devices
 }
 
-/// Queries `scanimage -d <device> --help` and parses supported sources, modes, and DPIs.
-pub fn probe_capabilities(device: &str, timeout: Duration) -> Result<ScannerCapabilities> {
-    let output = run_scanimage_with_timeout(&["-d", device, "--help"], timeout)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(ScannerError::ScannerCommandFailed(if stderr.is_empty() {
-            format!("Failed to probe scanner '{device}'")
+/// Backend preference order when collapsing duplicate SANE drivers for one physical scanner.
+/// Prefers `airscan:` > `escl:` > vendor/USB/network backends > `test` > `v4l:`.
+pub fn backend_priority(device_name: &str) -> u8 {
+    let lower = device_name.trim().to_ascii_lowercase();
+    if lower.starts_with("v4l:") {
+        4
+    } else if lower == "test" || lower.starts_with("test:") {
+        3
+    } else if lower.starts_with("airscan:") {
+        0
+    } else if lower.starts_with("escl:") {
+        1
+    } else {
+        2
+    }
+}
+
+fn extract_ipv4(text: &str) -> Option<String> {
+    let mut start = None;
+    for (idx, ch) in text.char_indices() {
+        let is_ip_char = ch.is_ascii_digit() || ch == '.';
+        if is_ip_char {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            if let Some(ip) = validate_ipv4(&text[s..idx]) {
+                return Some(ip);
+            }
+        }
+    }
+    if let Some(s) = start {
+        if let Some(ip) = validate_ipv4(&text[s..]) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+fn validate_ipv4(candidate: &str) -> Option<String> {
+    let parts: Vec<&str> = candidate.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    if parts
+        .iter()
+        .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
+    {
+        Some(parts.join("."))
+    } else {
+        None
+    }
+}
+
+fn is_placeholder_vendor(vendor: &str) -> bool {
+    let v = vendor.trim().to_ascii_lowercase();
+    v.is_empty() || matches!(v.as_str(), "escl" | "wsd" | "noname" | "unknown")
+}
+
+/// Computes a canonical identity key so multiple SANE backends (`airscan`, `escl`, `hpaio`, etc.)
+/// for the same physical device group together.
+pub fn device_identity_key(dev: &ScannerDevice) -> String {
+    if dev.is_video_device
+        || dev.name.starts_with("v4l:")
+        || dev.name == "test"
+        || dev.name.starts_with("test:")
+    {
+        return format!("exact:{}", dev.name);
+    }
+
+    if let Some(ip) = extract_ipv4(&dev.name).or_else(|| extract_ipv4(&dev.device_type)) {
+        return format!("ip:{ip}");
+    }
+
+    let raw_model = if !dev.model.trim().is_empty() {
+        dev.model.as_str()
+    } else {
+        dev.name.split(':').next_back().unwrap_or(&dev.name)
+    };
+    let normalized = raw_model
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), " ");
+    let tokens: Vec<&str> = normalized
+        .split_whitespace()
+        .filter(|tok| {
+            !matches!(
+                *tok,
+                "hp" | "hewlett"
+                    | "packard"
+                    | "canon"
+                    | "epson"
+                    | "brother"
+                    | "fujitsu"
+                    | "ricoh"
+                    | "xerox"
+                    | "lexmark"
+                    | "samsung"
+                    | "kyocera"
+                    | "escl"
+                    | "wsd"
+                    | "ssl"
+                    | "usb"
+                    | "network"
+            )
+        })
+        .collect();
+
+    if tokens.is_empty() {
+        format!("exact:{}", dev.name)
+    } else {
+        format!("model:{}", tokens.join(" "))
+    }
+}
+
+/// Collapses duplicate SANE backend entries pointing at the same physical scanner, keeping the
+/// highest-priority driver (`airscan` > `escl` > vendor backend) and enriching placeholder vendor names.
+pub fn deduplicate_devices(devices: &[ScannerDevice]) -> Vec<ScannerDevice> {
+    let mut groups: std::collections::HashMap<String, Vec<ScannerDevice>> =
+        std::collections::HashMap::new();
+    for dev in devices {
+        groups
+            .entry(device_identity_key(dev))
+            .or_default()
+            .push(dev.clone());
+    }
+
+    let mut result = Vec::with_capacity(groups.len());
+    for (_, mut group) in groups {
+        group.sort_by_key(|d| (backend_priority(&d.name), d.name.clone()));
+        let mut winner = group.remove(0);
+        if is_placeholder_vendor(&winner.vendor) {
+            if let Some(better_vendor) = group
+                .iter()
+                .map(|d| d.vendor.trim())
+                .find(|v| !is_placeholder_vendor(v))
+            {
+                winner.vendor = better_vendor.to_string();
+            }
+        }
+        result.push(winner);
+    }
+
+    result.sort_by_key(|d| (backend_priority(&d.name), d.name.clone()));
+    result
+}
+
+/// Generates alternate `sane-airscan` slot URIs (e.g. flipping `e0` <-> `e1`) because
+/// `sane-airscan` can reassign `e0`/`e1` indices across probes.
+pub fn airscan_slot_alternates(device: &str) -> Vec<String> {
+    let Some(after_prefix) = device.strip_prefix("airscan:") else {
+        return Vec::new();
+    };
+    let Some((slot, tail)) = after_prefix.split_once(':') else {
+        return Vec::new();
+    };
+    let mut chars = slot.chars();
+    let Some(kind) = chars.next().filter(|c| c.is_ascii_alphabetic()) else {
+        return Vec::new();
+    };
+    let idx_str: String = chars.collect();
+    let Ok(cur_idx) = idx_str.parse::<u32>() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for cand in [0u32, 1, 2] {
+        if cand != cur_idx {
+            out.push(format!("airscan:{kind}{cand}:{tail}"));
+        }
+    }
+    out
+}
+
+fn is_device_open_invalid_arg(err: &ScannerError) -> bool {
+    let ScannerError::ScannerCommandFailed(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("open of device") && lower.contains("invalid argument")
+}
+
+fn resolve_live_airscan_device(device: &str, timeout: Duration) -> Option<String> {
+    let tail = device.strip_prefix("airscan:")?.split_once(':')?.1;
+    let devices = list_devices(true, timeout).ok()?;
+    devices.into_iter().find_map(|d| {
+        let cand_tail = d.name.strip_prefix("airscan:")?.split_once(':')?.1;
+        (cand_tail.eq_ignore_ascii_case(tail) && d.name != device).then_some(d.name)
+    })
+}
+
+fn probe_capabilities_once(
+    device: &str,
+    source: Option<&str>,
+    timeout: Duration,
+) -> Result<ScannerCapabilities> {
+    let mut args = vec!["-d", device];
+    if let Some(src) = source.filter(|s| !s.trim().is_empty()) {
+        args.push("--source");
+        args.push(src);
+    }
+    args.push("-A");
+
+    let output = run_scanimage_with_timeout(&args, timeout)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr_lower = stderr.to_ascii_lowercase();
+    let stdout_lower = stdout.to_ascii_lowercase();
+
+    if !output.status.success()
+        || stderr_lower.contains("open of device")
+        || !stdout_lower.contains("options specific to device")
+    {
+        let err = ScannerError::ScannerCommandFailed(if stderr.is_empty() {
+            format!("Failed to probe scanner '{device}' ({})", output.status)
         } else {
             stderr
-        }));
+        });
+        if source.is_some() && !is_device_open_invalid_arg(&err) {
+            return probe_capabilities_once(device, None, timeout);
+        }
+        return Err(err);
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_capabilities(&text))
+    Ok(parse_capabilities(&stdout))
+}
+
+/// Queries `scanimage -d <device> [--source <source>] -A` and parses supported sources, modes,
+/// DPIs, duplex, and bed bounds, automatically retrying `airscan` slot shifts (`e0`/`e1`).
+pub fn probe_capabilities_for_source(
+    device: &str,
+    source: Option<&str>,
+    timeout: Duration,
+) -> Result<ScannerCapabilities> {
+    let first_err = match probe_capabilities_once(device, source, timeout) {
+        Ok(caps) => return Ok(caps),
+        Err(err) if is_device_open_invalid_arg(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    let mut tried = vec![device.to_string()];
+    for alt in airscan_slot_alternates(device) {
+        tried.push(alt.clone());
+        match probe_capabilities_once(&alt, source, timeout) {
+            Ok(caps) => return Ok(caps),
+            Err(err) if is_device_open_invalid_arg(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    if let Some(live) = resolve_live_airscan_device(device, Duration::from_secs(15)) {
+        if !tried.contains(&live) {
+            return probe_capabilities_once(&live, source, timeout);
+        }
+    }
+
+    Err(first_err)
+}
+
+/// Queries `scanimage -d <device> -A` and parses supported sources, modes, DPIs, duplex, and bed bounds.
+pub fn probe_capabilities(device: &str, timeout: Duration) -> Result<ScannerCapabilities> {
+    probe_capabilities_for_source(device, None, timeout)
 }
 
 fn strip_default_bracket(raw: &str) -> &str {
@@ -369,13 +632,14 @@ fn parse_mm_upper_bound(rest: &str) -> Option<f32> {
     }
 }
 
-/// Parses `--source`, `--mode`, `--resolution`, `-x`, and `-y` from `scanimage --help` output.
+/// Parses `--source`, `--mode`, `--resolution`, `-x`, `-y`, and `--duplex` from `scanimage -A` / `--help` output.
 pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
     let mut sources: Vec<String> = Vec::new();
     let mut modes: Vec<String> = Vec::new();
     let mut resolutions: Vec<u32> = Vec::new();
     let mut max_width_mm: Option<f32> = None;
     let mut max_height_mm: Option<f32> = None;
+    let mut has_duplex_option = false;
 
     for line in help_output.lines() {
         let trimmed = line.trim();
@@ -394,7 +658,19 @@ pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
             }
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("--source ") {
+        if let Some(rest) = trimmed
+            .strip_prefix("--duplex")
+            .filter(|r| r.starts_with(' ') || r.starts_with('['))
+        {
+            if !rest.contains("[inactive]") {
+                has_duplex_option = true;
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("--source ")
+            .or_else(|| trimmed.strip_prefix("--source="))
+        {
             if rest.contains("[inactive]") {
                 continue;
             }
@@ -405,7 +681,10 @@ pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
                     sources.push(item.to_string());
                 }
             }
-        } else if let Some(rest) = trimmed.strip_prefix("--mode ") {
+        } else if let Some(rest) = trimmed
+            .strip_prefix("--mode ")
+            .or_else(|| trimmed.strip_prefix("--mode="))
+        {
             if rest.contains("[inactive]") {
                 continue;
             }
@@ -416,7 +695,10 @@ pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
                     modes.push(item.to_string());
                 }
             }
-        } else if let Some(rest) = trimmed.strip_prefix("--resolution ") {
+        } else if let Some(rest) = trimmed
+            .strip_prefix("--resolution ")
+            .or_else(|| trimmed.strip_prefix("--resolution="))
+        {
             if rest.contains("[inactive]") {
                 continue;
             }
@@ -470,6 +752,10 @@ pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
     let adf_source_name = sources.iter().find(|s| is_adf_name(s)).cloned();
     let flatbed_source_name = sources.iter().find(|s| is_flatbed_name(s)).cloned();
     let has_adf = adf_source_name.is_some();
+    let supports_duplex = has_duplex_option
+        || sources
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains("duplex"));
 
     ScannerCapabilities {
         sources,
@@ -480,6 +766,7 @@ pub fn parse_capabilities(help_output: &str) -> ScannerCapabilities {
         flatbed_source_name,
         max_width_mm,
         max_height_mm,
+        supports_duplex,
     }
 }
 
@@ -650,6 +937,70 @@ where
         std::fs::create_dir_all(parent)?;
     }
 
+    let progress_cb = Arc::new(std::sync::Mutex::new(on_progress));
+    let first_err = match scan_single_once(
+        config,
+        output_path,
+        timeout,
+        cancel.as_ref(),
+        Arc::clone(&progress_cb),
+    ) {
+        Ok(path) => return Ok(path),
+        Err(err) if is_device_open_invalid_arg(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    let mut tried = vec![config.device.clone()];
+    for alt in airscan_slot_alternates(&config.device) {
+        if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(ScannerError::Cancelled);
+        }
+        tried.push(alt.clone());
+        let mut retry_cfg = config.clone();
+        retry_cfg.device = alt;
+        match scan_single_once(
+            &retry_cfg,
+            output_path,
+            timeout,
+            cancel.as_ref(),
+            Arc::clone(&progress_cb),
+        ) {
+            Ok(path) => return Ok(path),
+            Err(err) if is_device_open_invalid_arg(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    if let Some(live) = resolve_live_airscan_device(&config.device, Duration::from_secs(15)) {
+        if !tried.contains(&live) {
+            if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Err(ScannerError::Cancelled);
+            }
+            let mut retry_cfg = config.clone();
+            retry_cfg.device = live;
+            return scan_single_once(
+                &retry_cfg,
+                output_path,
+                timeout,
+                cancel.as_ref(),
+                progress_cb,
+            );
+        }
+    }
+
+    Err(first_err)
+}
+
+fn scan_single_once<F>(
+    config: &ScanJobConfig,
+    output_path: &Path,
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+    progress_cb: Arc<std::sync::Mutex<F>>,
+) -> Result<PathBuf>
+where
+    F: FnMut(ScanProgress) + Send + 'static,
+{
     let args = build_scan_args(config, ScanOutputTarget::SingleFile(output_path));
     let mut child = Command::new("scanimage")
         .args(&args)
@@ -664,10 +1015,13 @@ where
             let _ = reader.read_to_end(&mut buf);
         })
     });
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|err| spawn_stderr_progress_reader(err, None, on_progress));
+    let stderr_handle = child.stderr.take().map(|err| {
+        spawn_stderr_progress_reader(err, None, move |prog| {
+            if let Ok(mut cb) = progress_cb.lock() {
+                cb(prog);
+            }
+        })
+    });
 
     let start = Instant::now();
     let status = loop {
@@ -776,6 +1130,75 @@ where
     ensure_scanimage_exists()?;
     std::fs::create_dir_all(output_dir)?;
 
+    let progress_cb = Arc::new(std::sync::Mutex::new(on_progress));
+    let first_err = match scan_adf_batch_once(
+        config,
+        output_dir,
+        timeout,
+        cancel.as_ref(),
+        &mut on_page_scanned,
+        Arc::clone(&progress_cb),
+    ) {
+        Ok(pages) => return Ok(pages),
+        Err(err) if is_device_open_invalid_arg(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    let mut tried = vec![config.device.clone()];
+    for alt in airscan_slot_alternates(&config.device) {
+        if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(ScannerError::Cancelled);
+        }
+        tried.push(alt.clone());
+        let mut retry_cfg = config.clone();
+        retry_cfg.device = alt;
+        match scan_adf_batch_once(
+            &retry_cfg,
+            output_dir,
+            timeout,
+            cancel.as_ref(),
+            &mut on_page_scanned,
+            Arc::clone(&progress_cb),
+        ) {
+            Ok(pages) => return Ok(pages),
+            Err(err) if is_device_open_invalid_arg(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    if let Some(live) = resolve_live_airscan_device(&config.device, Duration::from_secs(15)) {
+        if !tried.contains(&live) {
+            if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Err(ScannerError::Cancelled);
+            }
+            let mut retry_cfg = config.clone();
+            retry_cfg.device = live;
+            return scan_adf_batch_once(
+                &retry_cfg,
+                output_dir,
+                timeout,
+                cancel.as_ref(),
+                &mut on_page_scanned,
+                progress_cb,
+            );
+        }
+    }
+
+    Err(first_err)
+}
+
+fn scan_adf_batch_once<FP, FG>(
+    config: &ScanJobConfig,
+    output_dir: &Path,
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_page_scanned: &mut FP,
+    progress_cb: Arc<std::sync::Mutex<FG>>,
+) -> Result<Vec<PathBuf>>
+where
+    FP: FnMut(PathBuf),
+    FG: FnMut(ScanProgress) + Send + 'static,
+{
     let mut adf_config = config.clone();
     adf_config.batch_adf = true;
 
@@ -791,10 +1214,13 @@ where
         .stdout
         .take()
         .ok_or_else(|| ScannerError::ScannerCommandFailed("Missing scanimage stdout".into()))?;
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|err| spawn_stderr_progress_reader(err, Some(Arc::clone(&current_page)), on_progress));
+    let stderr_handle = child.stderr.take().map(|err| {
+        spawn_stderr_progress_reader(err, Some(Arc::clone(&current_page)), move |prog| {
+            if let Ok(mut cb) = progress_cb.lock() {
+                cb(prog);
+            }
+        })
+    });
 
     let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
     let stdout_handle = std::thread::spawn(move || {
@@ -1076,5 +1502,113 @@ Options specific to device `test':
         let parsed_legacy = parse_device_list(legacy_mixed, false);
         assert_eq!(parsed_legacy.len(), 1);
         assert_eq!(parsed_legacy[0].name, "ok:scanner");
+    }
+
+    #[test]
+    fn deduplicates_multi_backend_network_and_model_scanners() {
+        let raw = vec![
+            ScannerDevice {
+                name: "escl:https://10.0.2.247:443".into(),
+                vendor: "HP".into(),
+                model: "LaserJet Pro MFP 3101-3108 [C2C1A8] SSL".into(),
+                device_type: "platen,adf scanner".into(),
+                is_video_device: false,
+            },
+            ScannerDevice {
+                name: "hpaio:/net/laserjet_pro_mfp_3101-3108?ip=10.0.2.247&queue=false".into(),
+                vendor: "Hewlett-Packard".into(),
+                model: "laserjet_pro_mfp_3101-3108".into(),
+                device_type: "all-in-one".into(),
+                is_video_device: false,
+            },
+            ScannerDevice {
+                name: "airscan:e0:HP LaserJet Pro MFP 3101-3108 [C2C1A8]".into(),
+                vendor: "eSCL".into(),
+                model: "HP LaserJet Pro MFP 3101-3108 [C2C1A8]".into(),
+                device_type: "ip=10.0.2.247".into(),
+                is_video_device: false,
+            },
+            ScannerDevice {
+                name: "escl:https://10.0.2.250:443".into(),
+                vendor: "Canon".into(),
+                model: "MF753Cdw".into(),
+                device_type: "platen,adf scanner".into(),
+                is_video_device: false,
+            },
+            ScannerDevice {
+                name: "v4l:/dev/video0".into(),
+                vendor: "Noname".into(),
+                model: "Dell Webcam WB7022".into(),
+                device_type: "virtual device".into(),
+                is_video_device: true,
+            },
+            ScannerDevice {
+                name: "v4l:/dev/video2".into(),
+                vendor: "Noname".into(),
+                model: "Dell Webcam WB7022".into(),
+                device_type: "virtual device".into(),
+                is_video_device: true,
+            },
+        ];
+
+        let deduped = deduplicate_devices(&raw);
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(
+            deduped[0].name,
+            "airscan:e0:HP LaserJet Pro MFP 3101-3108 [C2C1A8]"
+        );
+        // Placeholder vendor "eSCL" is enriched from the grouped HP/Hewlett-Packard entry.
+        assert_eq!(deduped[0].vendor, "HP");
+        assert_eq!(deduped[1].name, "escl:https://10.0.2.250:443");
+        assert_eq!(deduped[2].name, "v4l:/dev/video0");
+        assert_eq!(deduped[3].name, "v4l:/dev/video2");
+    }
+
+    #[test]
+    fn parses_airscan_all_options_capabilities() {
+        let all_opts = "\
+All options specific to device `airscan:e0:HP LaserJet Pro MFP 3101-3108 [C2C1A8]':
+  Standard:
+    --resolution 75|100|150|200|300|400|600|1200dpi [300]
+    --mode Color|Gray [Color]
+    --source Flatbed|ADF [Flatbed]
+  Geometry:
+    -l 0..215.9mm [0]
+    -t 0..297.011mm [0]
+    -x 0..215.9mm [215.9]
+    -y 0..297.011mm [297.011]
+";
+        let caps = parse_capabilities(all_opts);
+        assert_eq!(caps.sources, vec!["Flatbed", "ADF"]);
+        assert_eq!(caps.modes, vec!["Color", "Gray"]);
+        assert_eq!(
+            caps.resolutions,
+            vec![75, 100, 150, 200, 300, 400, 600, 1200]
+        );
+        assert!(caps.has_adf);
+        assert_eq!(caps.adf_source_name.as_deref(), Some("ADF"));
+        assert!((caps.max_width_mm.unwrap() - 215.9).abs() < 0.01);
+        assert!((caps.max_height_mm.unwrap() - 297.011).abs() < 0.01);
+        assert!(caps.summary().contains("75-1200 DPI"));
+        assert!(caps.summary().contains("216x297 mm"));
+    }
+
+    #[test]
+    fn generates_airscan_slot_alternates() {
+        assert_eq!(
+            airscan_slot_alternates("airscan:e0:HP LaserJet Pro MFP 3101-3108 [C2C1A8]"),
+            vec![
+                "airscan:e1:HP LaserJet Pro MFP 3101-3108 [C2C1A8]",
+                "airscan:e2:HP LaserJet Pro MFP 3101-3108 [C2C1A8]",
+            ]
+        );
+        assert_eq!(
+            airscan_slot_alternates("airscan:e1:HP LaserJet Pro MFP 3101-3108 [C2C1A8]"),
+            vec![
+                "airscan:e0:HP LaserJet Pro MFP 3101-3108 [C2C1A8]",
+                "airscan:e2:HP LaserJet Pro MFP 3101-3108 [C2C1A8]",
+            ]
+        );
+        assert!(airscan_slot_alternates("escl:https://10.0.2.247:443").is_empty());
     }
 }

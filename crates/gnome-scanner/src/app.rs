@@ -4,18 +4,19 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use scanner_core::{
     apply_rotation_and_deskew, available_package_managers, check_for_updates, check_worker,
-    compose_email_with_attachment, default_scan_presets, detect_auto_crop, detect_install_method,
-    download_and_apply_update_with_installer, estimate_skew_angle, export_docx_from_markdown,
-    export_html, export_image, export_json, export_markdown, export_pdf, export_plain_text,
-    export_searchable_pdf, export_tables_csv, export_tables_xlsx, export_to_watch_folder,
-    generate_thumbnail, has_auto_installer, infer_smart_metadata_from_ocr, list_devices,
-    list_printers, load_settings, print_pdf, probe_capabilities, run_ocr_cancellable,
-    run_setup_ocr_script, save_settings, scan_adf_batch_cancellable, scan_single_cancellable,
-    suggest_export_filename, upload_to_paperless_ngx, AnnotationKind, AppSettings, ColorFilter,
-    ContentPatch, DocumentSession, ImageExportFormat, OcrEngine, OcrRequestOptions, OcrResult,
-    PageAnnotation, PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage, Rotation,
-    ScanJobConfig, ScanPreset, ScanRegionMm, ScannerCapabilities, ScannerDevice, ScannerError,
-    UpdateCheckResult, UpdateInstallOutcome, WorkerStatus, CURRENT_VERSION,
+    compose_email_with_attachment, deduplicate_devices, default_scan_presets, detect_auto_crop,
+    detect_install_method, device_identity_key, download_and_apply_update_with_installer,
+    estimate_skew_angle, export_docx_from_markdown, export_html, export_image, export_json,
+    export_markdown, export_pdf, export_plain_text, export_searchable_pdf, export_tables_csv,
+    export_tables_xlsx, export_to_watch_folder, generate_thumbnail, has_auto_installer,
+    infer_smart_metadata_from_ocr, list_devices, list_printers, load_settings, open_image,
+    print_pdf, probe_capabilities_for_source, run_ocr_cancellable, run_setup_ocr_script,
+    save_settings, scan_adf_batch_cancellable, scan_single_cancellable, suggest_export_filename,
+    upload_to_paperless_ngx, AnnotationKind, AppSettings, ColorFilter, ContentPatch,
+    DocumentSession, ImageExportFormat, OcrEngine, OcrRequestOptions, OcrResult, PageAnnotation,
+    PageTransforms, PdfExportOptions, PdfPageSize, RenderedPage, Rotation, ScanJobConfig,
+    ScanPreset, ScanRegionMm, ScannerCapabilities, ScannerDevice, ScannerError, UpdateCheckResult,
+    UpdateInstallOutcome, WorkerStatus, CURRENT_VERSION,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -165,10 +166,12 @@ pub struct ScannerApp {
     pub(crate) content_redo_stack: Vec<ContentUndoEntry>,
 
     // Scanner hardware & preset state
+    pub(crate) all_devices: Vec<ScannerDevice>,
     pub(crate) devices: Vec<ScannerDevice>,
     pub(crate) selected_device_idx: Option<usize>,
     pub(crate) preferred_device_name: Option<String>,
     pub(crate) include_video_devices: bool,
+    pub(crate) show_all_backends: bool,
     pub(crate) capabilities: ScannerCapabilities,
     pub(crate) selected_source: String,
     pub(crate) selected_mode: String,
@@ -236,6 +239,9 @@ pub struct ScannerApp {
     rx: Receiver<WorkerEvent>,
     pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) is_discovering: bool,
+    pub(crate) discovery_started_at: Option<Instant>,
+    pub(crate) is_probing_capabilities: bool,
+    pub(crate) probing_started_at: Option<Instant>,
     pub(crate) is_scanning: bool,
     pub(crate) scan_started_at: Option<Instant>,
     pub(crate) scan_progress: Option<f32>,
@@ -279,18 +285,16 @@ impl ScannerApp {
         let session = DocumentSession::new().expect("Failed to create temp document session");
         let selected_page = None;
 
-        let (devices, selected_device_idx, preferred_device_name, caps, startup_status, has_saved) =
+        let (devices, selected_device_idx, preferred_device_name, caps, startup_status) =
             if let Some(saved_dev) = settings.last_device.clone().filter(ScannerDevice::is_valid) {
                 let name = saved_dev.name.clone();
-                let status = format!("Checking saved scanner ({})...", saved_dev.display_name());
                 let saved_caps = settings.last_capabilities.clone().unwrap_or_default();
                 (
                     vec![saved_dev],
                     Some(0),
                     Some(name),
                     saved_caps,
-                    status,
-                    true,
+                    "Searching for scanners...".to_string(),
                 )
             } else {
                 (
@@ -298,8 +302,7 @@ impl ScannerApp {
                     None,
                     None,
                     ScannerCapabilities::default(),
-                    "Ready — searching for scanners...".to_string(),
-                    false,
+                    "Searching for scanners...".to_string(),
                 )
             };
 
@@ -367,10 +370,12 @@ impl ScannerApp {
             search_match_idx: 0,
             content_undo_stack: Vec::new(),
             content_redo_stack: Vec::new(),
+            all_devices: devices.clone(),
             devices,
             selected_device_idx,
             preferred_device_name,
             include_video_devices: settings.include_video_devices,
+            show_all_backends: settings.show_all_backends,
             selected_source,
             selected_mode,
             selected_dpi,
@@ -426,6 +431,9 @@ impl ScannerApp {
             rx,
             cancel_flag: None,
             is_discovering: false,
+            discovery_started_at: None,
+            is_probing_capabilities: false,
+            probing_started_at: None,
             is_scanning: false,
             scan_started_at: None,
             scan_progress: None,
@@ -497,6 +505,7 @@ impl ScannerApp {
                 flatbed_source_name: Some("Flatbed".to_string()),
                 max_width_mm: Some(215.9),
                 max_height_mm: Some(297.0),
+                supports_duplex: false,
             };
             app.selected_source = "Flatbed".to_string();
             app.selected_mode = "Color".to_string();
@@ -532,11 +541,7 @@ impl ScannerApp {
             return app;
         }
 
-        if has_saved {
-            app.probe_selected_device(&cc.egui_ctx, true);
-        } else {
-            app.refresh_devices(&cc.egui_ctx);
-        }
+        app.refresh_devices(&cc.egui_ctx);
         app.refresh_worker_status(&cc.egui_ctx);
         if app.auto_check_updates {
             app.check_for_updates_async(&cc.egui_ctx, true);
@@ -578,6 +583,7 @@ impl ScannerApp {
             last_mode: Some(self.selected_mode.clone()),
             last_dpi: Some(self.selected_dpi),
             include_video_devices: self.include_video_devices,
+            show_all_backends: self.show_all_backends,
             last_export_dir: self.last_export_dir.clone(),
             dark_mode: Some(self.dark_mode),
             presets: self.presets.clone(),
@@ -746,7 +752,10 @@ impl ScannerApp {
             return;
         }
         self.is_discovering = true;
-        self.status_message = "Probing SANE scanner devices...".to_string();
+        self.discovery_started_at = Some(Instant::now());
+        if !self.is_busy() {
+            self.status_message = "Searching for scanners...".to_string();
+        }
         let include_video = self.include_video_devices;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -759,16 +768,71 @@ impl ScannerApp {
         });
     }
 
+    pub(crate) fn apply_device_list(&mut self, ctx: &egui::Context, probe_selected: bool) {
+        let prev_identity = self
+            .selected_device_idx
+            .and_then(|i| self.devices.get(i))
+            .map(device_identity_key);
+
+        self.devices = if self.show_all_backends {
+            self.all_devices.clone()
+        } else {
+            deduplicate_devices(&self.all_devices)
+        };
+
+        if self.devices.is_empty() {
+            self.selected_device_idx = None;
+            if !self.is_busy() {
+                self.status_message =
+                    "No scanners found. Connect a scanner or import files.".to_string();
+            }
+            return;
+        }
+
+        let matched_idx = self
+            .preferred_device_name
+            .as_deref()
+            .and_then(|pref| self.devices.iter().position(|d| d.name == pref))
+            .or_else(|| {
+                prev_identity.as_ref().and_then(|id| {
+                    self.devices
+                        .iter()
+                        .position(|d| &device_identity_key(d) == id)
+                })
+            });
+        let idx = matched_idx.unwrap_or(0);
+        self.selected_device_idx = Some(idx);
+        self.preferred_device_name = Some(self.devices[idx].name.clone());
+        if !self.is_busy() {
+            self.status_message = format!("Found {} scanner(s)", self.devices.len());
+        }
+        self.save_current_settings();
+        if probe_selected {
+            self.probe_selected_device(ctx, false);
+        }
+    }
+
     pub(crate) fn probe_selected_device(
         &mut self,
         ctx: &egui::Context,
         auto_discover_on_fail: bool,
     ) {
+        self.probe_selected_device_for_source(ctx, None, auto_discover_on_fail);
+    }
+
+    pub(crate) fn probe_selected_device_for_source(
+        &mut self,
+        ctx: &egui::Context,
+        source: Option<String>,
+        auto_discover_on_fail: bool,
+    ) {
         let Some(device) = self.current_device_name().map(str::to_string) else {
             return;
         };
-        if !auto_discover_on_fail {
-            self.status_message = format!("Reading capabilities for {device}...");
+        self.is_probing_capabilities = true;
+        self.probing_started_at = Some(Instant::now());
+        if !auto_discover_on_fail && !self.is_busy() {
+            self.status_message = format!("Querying capabilities for {device}...");
         }
         let timeout = if auto_discover_on_fail {
             Duration::from_secs(12)
@@ -779,10 +843,11 @@ impl ScannerApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let mut scanimage_missing = false;
-            let res = probe_capabilities(&device, timeout).map_err(|e| {
-                scanimage_missing = matches!(e, ScannerError::ScanImageMissing);
-                e.to_string()
-            });
+            let res =
+                probe_capabilities_for_source(&device, source.as_deref(), timeout).map_err(|e| {
+                    scanimage_missing = matches!(e, ScannerError::ScanImageMissing);
+                    e.to_string()
+                });
             let _ = tx.send(WorkerEvent::CapabilitiesLoaded {
                 device,
                 auto_discover_on_fail,
@@ -905,7 +970,7 @@ impl ScannerApp {
         } else {
             self.pending_filter
         };
-        let source = if enter_crop_mode {
+        let mut source = if enter_crop_mode {
             self.capabilities
                 .flatbed_source_name
                 .clone()
@@ -913,12 +978,34 @@ impl ScannerApp {
         } else {
             self.selected_source.clone()
         };
+        if !self.capabilities.sources.is_empty() && !self.capabilities.sources.contains(&source) {
+            source = self.capabilities.sources[0].clone();
+        }
+
+        let mut mode = self.selected_mode.clone();
+        if !self.capabilities.modes.is_empty() && !self.capabilities.modes.contains(&mode) {
+            mode = self.capabilities.modes[0].clone();
+        }
+
+        let mut effective_dpi = dpi;
+        if !self.capabilities.resolutions.is_empty()
+            && !self.capabilities.resolutions.contains(&effective_dpi)
+        {
+            if let Some(&nearest) = self
+                .capabilities
+                .resolutions
+                .iter()
+                .min_by_key(|&&r| r.abs_diff(effective_dpi))
+            {
+                effective_dpi = nearest;
+            }
+        }
 
         let config = ScanJobConfig {
             device,
             source: Some(source),
-            mode: Some(self.selected_mode.clone()),
-            dpi,
+            mode: Some(mode),
+            dpi: effective_dpi,
             batch_adf,
             max_pages: if batch_adf && self.adf_max_pages > 0 {
                 Some(self.adf_max_pages)
@@ -955,7 +1042,7 @@ impl ScannerApp {
                         count += 1;
                         let _ = tx_page.send(WorkerEvent::PageScanned {
                             path,
-                            dpi,
+                            dpi: effective_dpi,
                             label: Some(format!("ADF Page {count}")),
                             auto_deskew,
                             auto_crop,
@@ -982,18 +1069,29 @@ impl ScannerApp {
         } else {
             let dest = self.session.allocate_scan_path("png");
             self.status_message = if enter_crop_mode {
-                format!("Acquiring {dpi} DPI preview...")
+                format!("Acquiring {effective_dpi} DPI preview...")
             } else if region.is_some() {
-                format!("Scanning selected region ({dpi} DPI)...")
+                format!("Scanning selected region ({effective_dpi} DPI)...")
+            } else if effective_dpi >= 600 {
+                format!(
+                    "Scanning at {effective_dpi} DPI (high resolution — may take 1–4 minutes)..."
+                )
             } else {
-                format!("Connecting to scanner & warming up ({dpi} DPI)...")
+                format!("Connecting to scanner & warming up ({effective_dpi} DPI)...")
             };
             let label = if enter_crop_mode {
-                Some(format!("Preview ({dpi} DPI)"))
+                Some(format!("Preview ({effective_dpi} DPI)"))
             } else if region.is_some() {
-                Some(format!("Region Scan ({dpi} DPI)"))
+                Some(format!("Region Scan ({effective_dpi} DPI)"))
             } else {
                 None
+            };
+            let scan_timeout = if effective_dpi >= 1200 {
+                Duration::from_secs(420)
+            } else if effective_dpi >= 600 {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(90)
             };
             std::thread::spawn(move || {
                 let tx_prog = tx.clone();
@@ -1001,7 +1099,7 @@ impl ScannerApp {
                 let res = scan_single_cancellable(
                     &config,
                     &dest,
-                    Duration::from_secs(90),
+                    scan_timeout,
                     Some(cancel),
                     move |prog| {
                         let _ = tx_prog.send(WorkerEvent::ScanProgress {
@@ -1015,7 +1113,7 @@ impl ScannerApp {
                     Ok(path) => {
                         let _ = tx.send(WorkerEvent::PageScanned {
                             path,
-                            dpi,
+                            dpi: effective_dpi,
                             label,
                             auto_deskew,
                             auto_crop,
@@ -2189,31 +2287,17 @@ impl ScannerApp {
             match event {
                 WorkerEvent::DevicesLoaded(res) => {
                     self.is_discovering = false;
+                    self.discovery_started_at = None;
                     match res {
                         Ok(devices) => {
-                            self.devices = devices;
-                            if self.devices.is_empty() {
-                                self.selected_device_idx = None;
-                                self.status_message =
-                                    "No scanners found. Connect a scanner or import files."
-                                        .to_string();
-                            } else {
-                                let matched_idx =
-                                    self.preferred_device_name.as_deref().and_then(|pref| {
-                                        self.devices.iter().position(|d| d.name == pref)
-                                    });
-                                let idx = matched_idx.unwrap_or(0);
-                                self.selected_device_idx = Some(idx);
-                                self.preferred_device_name = Some(self.devices[idx].name.clone());
-                                self.status_message =
-                                    format!("Found {} scanner(s)", self.devices.len());
-                                self.save_current_settings();
-                                self.probe_selected_device(ctx, false);
-                            }
+                            self.all_devices = devices;
+                            self.apply_device_list(ctx, true);
                         }
                         Err(err) => {
                             self.error_banner = Some(err);
-                            self.status_message = "Scanner discovery failed".to_string();
+                            if !self.is_busy() {
+                                self.status_message = "Scanner discovery failed".to_string();
+                            }
                         }
                     }
                 }
@@ -2224,6 +2308,8 @@ impl ScannerApp {
                     result,
                 } => {
                     if self.current_device_name() == Some(device.as_str()) {
+                        self.is_probing_capabilities = false;
+                        self.probing_started_at = None;
                         match result {
                             Ok(caps) => {
                                 if !caps.sources.contains(&self.selected_source) {
@@ -2248,18 +2334,22 @@ impl ScannerApp {
                                     };
                                 }
                                 self.capabilities = caps;
-                                self.status_message = format!("Ready ({device})");
+                                if !self.is_busy() {
+                                    self.status_message =
+                                        format!("Ready — {}", self.capabilities.summary());
+                                }
                                 self.save_current_settings();
                             }
                             Err(err) => {
                                 if auto_discover_on_fail && !scanimage_missing {
+                                    self.all_devices.clear();
                                     self.devices.clear();
                                     self.selected_device_idx = None;
                                     self.status_message =
                                         "Saved scanner appears offline — searching for available scanners..."
                                             .to_string();
                                     self.refresh_devices(ctx);
-                                } else {
+                                } else if !self.is_busy() {
                                     self.status_message = format!("Using default settings ({err})");
                                 }
                             }
@@ -2503,7 +2593,7 @@ impl ScannerApp {
             .as_ref()
             .is_some_and(|(id, _, _)| id == page_id);
         if !hit {
-            let raw = image::open(source_path).ok()?;
+            let raw = open_image(source_path).ok()?;
             let (w, h) = raw.dimensions();
             let preview_proxy = if w > PREVIEW_MAX_DIM || h > PREVIEW_MAX_DIM {
                 raw.resize(PREVIEW_MAX_DIM, PREVIEW_MAX_DIM, FilterType::Triangle)
@@ -2528,11 +2618,11 @@ impl ScannerApp {
                 if id == page_id {
                     resize_proxy_if_needed(draft_proxy, THUMB_PROXY_MAX_DIM)
                 } else {
-                    let raw = image::open(source_path).ok()?;
+                    let raw = open_image(source_path).ok()?;
                     resize_proxy_if_needed(&raw, THUMB_PROXY_MAX_DIM)
                 }
             } else {
-                let raw = image::open(source_path).ok()?;
+                let raw = open_image(source_path).ok()?;
                 resize_proxy_if_needed(&raw, THUMB_PROXY_MAX_DIM)
             };
             self.thumb_source_cache
@@ -2903,7 +2993,7 @@ impl ScannerApp {
                     });
 
                 let mut newly_selected = self.selected_device_idx;
-                egui::ComboBox::from_id_salt("scanner_combo")
+                let combo_resp = egui::ComboBox::from_id_salt("scanner_combo")
                     .width(210.0)
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
@@ -2911,6 +3001,9 @@ impl ScannerApp {
                             ui.selectable_value(&mut newly_selected, Some(idx), dev.display_name());
                         }
                     });
+                combo_resp
+                    .response
+                    .on_hover_text(format!("Capabilities: {}", self.capabilities.summary()));
                 if newly_selected != self.selected_device_idx {
                     self.selected_device_idx = newly_selected;
                     self.preferred_device_name = newly_selected
@@ -2938,6 +3031,19 @@ impl ScannerApp {
                 {
                     self.save_current_settings();
                     self.refresh_devices(ctx);
+                }
+
+                if ui
+                    .checkbox(&mut self.show_all_backends, "All drivers")
+                    .on_hover_text(
+                        "Show all SANE driver backends separately (airscan, escl, hpaio, etc.)",
+                    )
+                    .changed()
+                {
+                    self.save_current_settings();
+                    if !self.all_devices.is_empty() {
+                        self.apply_device_list(ctx, true);
+                    }
                 }
 
                 ui.separator();
@@ -2982,6 +3088,13 @@ impl ScannerApp {
                     self.pending_remove_blanks = false;
                     self.pending_filter = None;
                     self.save_current_settings();
+                    if self.selected_source != prev_source {
+                        self.probe_selected_device_for_source(
+                            ctx,
+                            Some(self.selected_source.clone()),
+                            false,
+                        );
+                    }
                 }
 
                 ui.separator();
@@ -3190,7 +3303,7 @@ impl ScannerApp {
             }
 
             ui.horizontal(|ui| {
-                if self.is_busy() {
+                if self.is_busy() || self.is_discovering || self.is_probing_capabilities {
                     ui.spinner();
                 }
                 ui.label(&self.status_message);
@@ -3207,6 +3320,26 @@ impl ScannerApp {
                         bar = bar.show_percentage();
                     }
                     ui.add(bar);
+                } else if self.is_discovering {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                    let t = ctx.input(|i| i.time) as f32;
+                    let pulse = 0.15 + 0.70 * (0.5 + 0.5 * (t * 2.2).sin());
+                    ui.add(
+                        egui::ProgressBar::new(pulse)
+                            .desired_width(150.0)
+                            .text("Searching...")
+                            .animate(true),
+                    );
+                } else if self.is_probing_capabilities {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                    let t = ctx.input(|i| i.time) as f32;
+                    let pulse = 0.15 + 0.70 * (0.5 + 0.5 * (t * 2.2).sin());
+                    ui.add(
+                        egui::ProgressBar::new(pulse)
+                            .desired_width(150.0)
+                            .text("Reading options...")
+                            .animate(true),
+                    );
                 }
 
                 if let Some(idx) = self.selected_page {

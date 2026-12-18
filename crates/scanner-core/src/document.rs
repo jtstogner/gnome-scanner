@@ -435,7 +435,7 @@ impl DocumentSession {
         let page = self.pages.get(index).ok_or_else(|| {
             ScannerError::InvalidDocument(format!("Page index {index} out of bounds"))
         })?;
-        let raw = image::open(&page.source_path)?;
+        let raw = crate::imaging::open_image(&page.source_path)?;
         Ok(apply_transforms(&raw, &page.transforms))
     }
 

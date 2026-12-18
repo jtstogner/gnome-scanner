@@ -5,6 +5,72 @@ use scanner_core::{AnnotationKind, CropRect};
 use std::time::Duration;
 
 fn render_active_banners(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+    if app.is_discovering {
+        ctx.request_repaint_after(Duration::from_millis(80));
+        let elapsed_secs = app
+            .discovery_started_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+
+        egui::Frame::group(ui.style())
+            .fill(accent_color(app.dark_mode).gamma_multiply(0.14))
+            .stroke(egui::Stroke::new(1.0_f32, accent_color(app.dark_mode)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.strong("Searching for scanners...");
+                    if elapsed_secs > 0 {
+                        ui.small(format!("({elapsed_secs}s)"));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.small("App remains ready while scanning for devices");
+                    });
+                });
+                ui.add_space(4.0);
+                let t = ctx.input(|i| i.time) as f32;
+                let pulse = 0.15 + 0.70 * (0.5 + 0.5 * (t * 2.2).sin());
+                ui.add(
+                    egui::ProgressBar::new(pulse)
+                        .desired_width(f32::INFINITY)
+                        .text("Searching for SANE scanners...")
+                        .animate(true),
+                );
+            });
+        ui.add_space(6.0);
+    } else if app.is_probing_capabilities {
+        ctx.request_repaint_after(Duration::from_millis(80));
+        let elapsed_secs = app
+            .probing_started_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+
+        egui::Frame::group(ui.style())
+            .fill(accent_color(app.dark_mode).gamma_multiply(0.14))
+            .stroke(egui::Stroke::new(1.0_f32, accent_color(app.dark_mode)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.strong("Querying scanner capabilities...");
+                    if elapsed_secs > 0 {
+                        ui.small(format!("({elapsed_secs}s)"));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.small("App remains ready while reading scanner options");
+                    });
+                });
+                ui.add_space(4.0);
+                let t = ctx.input(|i| i.time) as f32;
+                let pulse = 0.15 + 0.70 * (0.5 + 0.5 * (t * 2.2).sin());
+                ui.add(
+                    egui::ProgressBar::new(pulse)
+                        .desired_width(f32::INFINITY)
+                        .text("Reading sources, modes, DPIs, and platen size...")
+                        .animate(true),
+                );
+            });
+        ui.add_space(6.0);
+    }
+
     if app.is_scanning {
         ctx.request_repaint_after(Duration::from_millis(80));
         let elapsed_secs = app
