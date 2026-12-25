@@ -4918,3 +4918,579 @@ fn dynamic_to_color_image(img: &DynamicImage) -> ColorImage {
         }
     }
 }
+
+#[cfg(test)]
+impl ScannerApp {
+    fn new_for_test(ctx: &egui::Context) -> Self {
+        apply_adwaita_theme(ctx, true);
+
+        let (tx, rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::channel::<(String, PathBuf, egui::Context)>();
+        let mut session = DocumentSession::new().expect("temp session");
+        let img_path = session.allocate_scan_path("png");
+        let sample = image::RgbImage::from_pixel(400, 520, image::Rgb([240, 240, 238]));
+        sample.save(&img_path).expect("save sample png");
+        let _ = session
+            .add_page_from_file(img_path, 300, Some("Page 1".to_string()))
+            .expect("add page");
+
+        let mut ocr_result = OcrResult {
+            markdown: "# Sample Invoice\n\nTotal: $123.45\n".to_string(),
+            plain_text: "Sample Invoice\nTotal: $123.45\n".to_string(),
+            html: "<h1>Sample Invoice</h1><p>Total: $123.45</p>".to_string(),
+            docling_json: serde_json::json!({"pages": []}),
+            pages: vec![scanner_core::OcrPage {
+                page_index: 0,
+                width: 400.0,
+                height: 520.0,
+                blocks: vec![scanner_core::OcrTextBlock {
+                    id: "p0_b0".to_string(),
+                    text: "Sample Invoice".to_string(),
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.5,
+                    h: 0.08,
+                    orig_x: Some(0.1),
+                    orig_y: Some(0.1),
+                }],
+            }],
+        };
+        ocr_result.ensure_block_ids();
+
+        let mut selected_pages = BTreeSet::new();
+        selected_pages.insert(0);
+
+        Self {
+            session,
+            selected_page: Some(0),
+            selected_pages,
+            dark_mode: true,
+            show_inspector: true,
+            inspector_tab: InspectorTab::Enhance,
+            ocr_preview_tab: OcrPreviewTab::Markdown,
+            zoom_mode: ZoomMode::FitPage,
+            zoom: 1.0,
+            pending_scroll_offset: None,
+            compare_mode: false,
+            compare_split: 0.5,
+            crop_mode: false,
+            active_crop_handle: None,
+            dewarp_mode: false,
+            active_dewarp_corner: None,
+            book_split_mode: false,
+            book_split_ratio: 0.5,
+            annotation_tool: AnnotationTool::None,
+            drawing_annotation: None,
+            annotation_counter: 0,
+            is_dragging_slider: false,
+            show_ocr_overlay: false,
+            selected_ocr_block: None,
+            dragging_ocr_block: None,
+            show_search_bar: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_match_idx: 0,
+            content_undo_stack: Vec::new(),
+            content_redo_stack: Vec::new(),
+            show_signature_dialog: false,
+            sig_strokes: Vec::new(),
+            sig_active_stroke: None,
+            sig_ink_color: [20, 30, 60],
+            saved_signature_path: None,
+            stamp_date_text: "2026-12-25".to_string(),
+            stamp_text_color: [192, 28, 40],
+            placing_stamp: None,
+            selected_stamp_id: None,
+            dragging_stamp: None,
+            stamp_counter: 0,
+            all_devices: Vec::new(),
+            devices: Vec::new(),
+            selected_device_idx: None,
+            preferred_device_name: None,
+            include_video_devices: false,
+            show_all_backends: false,
+            capabilities: ScannerCapabilities::default(),
+            selected_source: "Flatbed".to_string(),
+            selected_mode: "Color".to_string(),
+            selected_dpi: 300,
+            adf_max_pages: 0,
+            presets: default_scan_presets(),
+            active_preset_idx: None,
+            pending_auto_deskew: false,
+            pending_auto_crop: false,
+            pending_remove_blanks: false,
+            pending_filter: None,
+            duplex_front_count: None,
+            duplex_reverse_backs: true,
+            pdf_title: "Scanned Document".to_string(),
+            pdf_author: String::new(),
+            pdf_subject: String::new(),
+            pdf_keywords: String::new(),
+            pdf_user_password: String::new(),
+            pdf_owner_password: String::new(),
+            pdf_quality: 85,
+            pdf_page_size: PdfPageSize::Original,
+            pdf_max_dpi: None,
+            image_format: ImageExportFormat::Png,
+            image_quality: 90,
+            image_scope: ImageExportScope::AllPages,
+            last_export_dir: None,
+            last_saved_path: None,
+            recent_sessions: Vec::new(),
+            images_folder: PathBuf::from("/tmp"),
+            documents_folder: PathBuf::from("/tmp"),
+            auto_save_scans: false,
+            active_scan_intent: ScanIntent::Document,
+            last_scan_was_preview: false,
+            scan_start_page_count: 0,
+            show_settings_dialog: false,
+            show_shortcuts_dialog: false,
+            show_presets_dialog: false,
+            editing_preset_idx: Some(0),
+            show_print_dialog: false,
+            available_printers: Vec::new(),
+            selected_printer: None,
+            print_copies: 1,
+            show_batch_split_dialog: false,
+            split_by_blanks: true,
+            split_every_n: 2,
+            split_searchable: true,
+            watch_folder: None,
+            paperless_url: String::new(),
+            paperless_token: String::new(),
+            paperless_tags: String::new(),
+            worker_status: Some(WorkerStatus {
+                available: true,
+                docling_installed: true,
+                python_version: "3.13".to_string(),
+                docling_version: Some("2.0.0".to_string()),
+                executable: "/usr/bin/python3".to_string(),
+                message: "Ready".to_string(),
+            }),
+            ocr_engine: OcrEngine::Auto,
+            ocr_languages_input: "en".to_string(),
+            ocr_force_full_page: true,
+            ocr_confidence: 0.5,
+            ocr_det_box_thresh: 0.5,
+            ocr_scale: 3.0,
+            ocr_json_pretty: serde_json::to_string_pretty(&ocr_result.docling_json)
+                .unwrap_or_default(),
+            ocr_result: Some(ocr_result),
+            is_installing_ocr: false,
+            ocr_install_log: Vec::new(),
+            tx,
+            rx,
+            decode_tx,
+            pending_decodes: HashSet::new(),
+            failed_decodes: HashSet::new(),
+            live_scan_preview: None,
+            cancel_flag: None,
+            is_discovering: false,
+            discovery_started_at: None,
+            is_probing_capabilities: false,
+            probing_started_at: None,
+            is_scanning: false,
+            scan_started_at: None,
+            scan_progress: None,
+            is_running_ocr: false,
+            is_exporting: false,
+            status_message: "Ready".to_string(),
+            progress_fraction: None,
+            error_banner: None,
+            auto_check_updates: false,
+            skipped_update_version: None,
+            update_package_manager: "auto".to_string(),
+            is_checking_updates: false,
+            is_updating: false,
+            update_check: None,
+            update_outcome: None,
+            update_banner_dismissed: false,
+            show_update_dialog: false,
+            app_icon_tex: None,
+            preview_source_cache: None,
+            thumb_source_cache: HashMap::new(),
+            raw_preview_cache: None,
+            preview_cache: None,
+            uncropped_cache: None,
+            thumb_cache: HashMap::new(),
+            demo_capture_state: None,
+        }
+    }
+
+    fn render_frame_for_test(&mut self, ctx: &egui::Context) {
+        self.render_top_toolbar(ctx);
+        self.render_status_bar(ctx);
+        ui_sidebar::render(self, ctx);
+        self.is_dragging_slider = false;
+        ui_inspector::render(self, ctx);
+        ui_canvas::render(self, ctx);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use egui::containers::panel::PanelState;
+
+    fn panel_sizes(ctx: &egui::Context) -> [Option<[f32; 2]>; 4] {
+        let names = [
+            "top_toolbar",
+            "status_bar",
+            "pages_sidebar",
+            "inspector_panel",
+        ];
+        names.map(|name| {
+            PanelState::load(ctx, egui::Id::new(name)).map(|s| [s.rect.width(), s.rect.height()])
+        })
+    }
+
+    #[test]
+    fn panel_and_toolbar_widths_do_not_drift_on_canvas_mouse_move() {
+        let names = [
+            "top_toolbar",
+            "status_bar",
+            "pages_sidebar",
+            "inspector_panel",
+        ];
+        let scales = [1.0_f32, 1.25_f32, 1.5_f32];
+        let cases = [
+            ("enhance_bw", true, InspectorTab::Enhance, ZoomMode::FitPage),
+            (
+                "enhance_full",
+                true,
+                InspectorTab::Enhance,
+                ZoomMode::FitPage,
+            ),
+            ("export", true, InspectorTab::Export, ZoomMode::FitPage),
+            (
+                "export_expanded",
+                true,
+                InspectorTab::Export,
+                ZoomMode::FitPage,
+            ),
+            ("ocr", true, InspectorTab::Ocr, ZoomMode::FitPage),
+            (
+                "no_inspector_manual_zoom",
+                false,
+                InspectorTab::Enhance,
+                ZoomMode::Manual,
+            ),
+            (
+                "min_widths_enhance",
+                true,
+                InspectorTab::Enhance,
+                ZoomMode::FitWidth,
+            ),
+            ("min_widths_ocr", true, InspectorTab::Ocr, ZoomMode::FitPage),
+            (
+                "sidebar_multipage_landscape",
+                true,
+                InspectorTab::Enhance,
+                ZoomMode::FitPage,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+
+        for &ppp in &scales {
+            for &(case_name, show_inspector, tab, zoom_mode) in &cases {
+                let ctx = egui::Context::default();
+                let mut app = ScannerApp::new_for_test(&ctx);
+                app.show_inspector = show_inspector;
+                app.inspector_tab = tab;
+                app.zoom_mode = zoom_mode;
+                app.zoom = 1.25;
+                if let Some(p) = app.session.pages_mut().get_mut(0) {
+                    p.transforms.filter = ColorFilter::DocumentBw { threshold: 150 };
+                    if case_name == "enhance_full" {
+                        p.transforms.annotations.push(PageAnnotation {
+                            id: "a1".to_string(),
+                            kind: AnnotationKind::RedactBlack,
+                            x: 0.1,
+                            y: 0.1,
+                            w: 0.2,
+                            h: 0.1,
+                        });
+                        p.transforms.stamps.push(PageStamp {
+                            id: "s1".to_string(),
+                            kind: StampKind::Text {
+                                text: "APPROVED".to_string(),
+                                color: [200, 0, 0],
+                            },
+                            x: 0.2,
+                            y: 0.2,
+                            w: 0.2,
+                            h: 0.08,
+                            opacity: 0.85,
+                        });
+                    }
+                }
+                if case_name == "enhance_full" {
+                    app.crop_mode = true;
+                    app.book_split_mode = true;
+                    app.placing_stamp = Some(StampKind::Text {
+                        text: "DRAFT".to_string(),
+                        color: [0, 120, 0],
+                    });
+                }
+                if case_name == "ocr" {
+                    app.ocr_install_log = vec!["Installing docling...".to_string()];
+                }
+                if case_name.starts_with("min_widths_") {
+                    ctx.data_mut(|d| {
+                        d.insert_persisted(
+                            egui::Id::new("pages_sidebar"),
+                            PanelState {
+                                rect: egui::Rect::from_min_size(
+                                    egui::pos2(0.0, 80.0),
+                                    egui::vec2(160.0, 690.0),
+                                ),
+                            },
+                        );
+                        d.insert_persisted(
+                            egui::Id::new("inspector_panel"),
+                            PanelState {
+                                rect: egui::Rect::from_min_size(
+                                    egui::pos2(1020.0, 80.0),
+                                    egui::vec2(260.0, 690.0),
+                                ),
+                            },
+                        );
+                    });
+                }
+
+                // Pre-populate preview & thumb textures so the full canvas renders without threads.
+                let sample = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                    400,
+                    520,
+                    image::Rgb([240, 240, 238]),
+                ));
+                let page_id = app.session.pages()[0].id.clone();
+                let transforms = app.session.pages()[0].transforms.clone();
+                let preview_tex = ctx.load_texture(
+                    "test_preview",
+                    dynamic_to_color_image(&sample),
+                    TextureOptions::LINEAR,
+                );
+                let thumb_tex = ctx.load_texture(
+                    "test_thumb",
+                    dynamic_to_color_image(&sample),
+                    TextureOptions::LINEAR,
+                );
+                app.preview_cache = Some((
+                    page_id.clone(),
+                    transforms.clone(),
+                    false,
+                    preview_tex,
+                    [400, 520],
+                ));
+                app.thumb_cache
+                    .insert(page_id, (transforms, thumb_tex.clone()));
+
+                if case_name == "sidebar_multipage_landscape" {
+                    let landscape = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                        600,
+                        400,
+                        image::Rgb([232, 236, 240]),
+                    ));
+                    let landscape_tex = ctx.load_texture(
+                        "test_thumb_landscape",
+                        dynamic_to_color_image(&landscape),
+                        TextureOptions::LINEAR,
+                    );
+                    let src_path = app.session.pages()[0].source_path.clone();
+                    for i in 1..8 {
+                        let lbl = if i == 2 {
+                            "very_long_imported_document_filename_2026_12_25_scan.png".to_string()
+                        } else {
+                            format!("Page {}", i + 1)
+                        };
+                        let idx = app
+                            .session
+                            .add_page_from_file(src_path.clone(), 300, Some(lbl))
+                            .expect("add extra page");
+                        let p = &app.session.pages()[idx];
+                        let tex = if i == 1 {
+                            landscape_tex.clone()
+                        } else {
+                            thumb_tex.clone()
+                        };
+                        app.thumb_cache
+                            .insert(p.id.clone(), (p.transforms.clone(), tex));
+                    }
+                    app.selected_pages.insert(0);
+                    app.selected_pages.insert(1);
+                    app.selected_pages.insert(2);
+                    app.duplex_front_count = Some(4);
+                }
+
+                let mut at_f4 = None;
+                let mut at_f15 = None;
+                let mut at_f40 = None;
+                let mut saw_open_password = false;
+                let mut saw_paperless_url = false;
+                let mut canvas_btn_pos_f4 = Vec::new();
+                let mut canvas_btn_pos_f40 = Vec::new();
+
+                let mut clicked_collapsings = false;
+                for frame in 0..41 {
+                    let mut events = vec![egui::Event::PointerMoved(egui::pos2(
+                        300.0 + (frame as f32) * 7.0,
+                        250.0 + (frame as f32) * 5.0,
+                    ))];
+                    if case_name == "export_expanded" && frame == 0 {
+                        events.clear();
+                    }
+                    let raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(1280.0, 800.0),
+                        )),
+                        events,
+                        viewports: std::iter::once((
+                            egui::ViewportId::ROOT,
+                            egui::ViewportInfo {
+                                native_pixels_per_point: Some(ppp),
+                                ..Default::default()
+                            },
+                        ))
+                        .collect(),
+                        ..Default::default()
+                    };
+                    let full_output = ctx.run(raw_input, |ctx| {
+                        app.render_frame_for_test(ctx);
+                    });
+
+                    for cs in &full_output.shapes {
+                        if let egui::Shape::Text(t) = &cs.shape {
+                            let txt = t.galley.text();
+                            if txt == "Open Password:" {
+                                saw_open_password = true;
+                            }
+                            if txt == "Paperless URL:" {
+                                saw_paperless_url = true;
+                            }
+                            if matches!(txt, "Rotate 90° CCW" | "Reset Page" | "Fit" | "+") {
+                                if frame == 4 {
+                                    canvas_btn_pos_f4.push((txt.to_string(), [t.pos.x, t.pos.y]));
+                                } else if frame == 40 {
+                                    canvas_btn_pos_f40.push((txt.to_string(), [t.pos.x, t.pos.y]));
+                                }
+                            }
+                        }
+                    }
+
+                    if case_name == "export_expanded" && !clicked_collapsings {
+                        clicked_collapsings = true;
+                        let mut found_positions = Vec::new();
+                        for cs in &full_output.shapes {
+                            if let egui::Shape::Text(t) = &cs.shape {
+                                let txt = t.galley.text();
+                                if txt == "Metadata & Password"
+                                    || txt == "Watch Folder & Paperless-ngx"
+                                {
+                                    found_positions.push(t.pos + egui::vec2(10.0, 6.0));
+                                }
+                            }
+                        }
+                        for pos in found_positions {
+                            let click_in = egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::vec2(1280.0, 800.0),
+                                )),
+                                events: vec![
+                                    egui::Event::PointerMoved(pos),
+                                    egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: true,
+                                        modifiers: egui::Modifiers::default(),
+                                    },
+                                    egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        modifiers: egui::Modifiers::default(),
+                                    },
+                                ],
+                                viewports: std::iter::once((
+                                    egui::ViewportId::ROOT,
+                                    egui::ViewportInfo {
+                                        native_pixels_per_point: Some(ppp),
+                                        ..Default::default()
+                                    },
+                                ))
+                                .collect(),
+                                ..Default::default()
+                            };
+                            let _ = ctx.run(click_in, |ctx| {
+                                app.render_frame_for_test(ctx);
+                            });
+                        }
+                    }
+
+                    let sizes = panel_sizes(&ctx);
+                    if frame == 4 {
+                        at_f4 = Some(sizes);
+                    } else if frame == 15 {
+                        at_f15 = Some(sizes);
+                    } else if frame == 40 {
+                        at_f40 = Some(sizes);
+                    }
+                }
+
+                if case_name == "export_expanded" && (!saw_open_password || !saw_paperless_url) {
+                    failures.push(format!(
+                        "ppp={ppp:.2} export_expanded did not open collapsings (open_pw={saw_open_password}, paperless={saw_paperless_url})"
+                    ));
+                }
+
+                let f4 = at_f4.unwrap();
+                let f15 = at_f15.unwrap();
+                let f40 = at_f40.unwrap();
+                for (i, name) in names.iter().enumerate() {
+                    if let (Some(s4), Some(s40)) = (f4[i], f40[i]) {
+                        let dw = (s40[0] - s4[0]).abs();
+                        let dh = (s40[1] - s4[1]).abs();
+                        if dw > 0.01 || dh > 0.01 {
+                            failures.push(format!(
+                                "ppp={ppp:.2} case={case_name} panel={name}: f4={s4:?} f15={:?} f40={s40:?} (dw={dw:.3}, dh={dh:.3})",
+                                f15[i]
+                            ));
+                        }
+                    }
+                }
+                if case_name == "sidebar_multipage_landscape" {
+                    if let Some(s40) = f40[2] {
+                        if (s40[0] - 195.0).abs() > 0.01 {
+                            failures.push(format!(
+                                "ppp={ppp:.2} case={case_name} pages_sidebar expanded from 195.0 to {:.3}",
+                                s40[0]
+                            ));
+                        }
+                    }
+                }
+                if canvas_btn_pos_f4.len() == canvas_btn_pos_f40.len() {
+                    for ((l4, p4), (l40, p40)) in
+                        canvas_btn_pos_f4.iter().zip(canvas_btn_pos_f40.iter())
+                    {
+                        let dx = (p40[0] - p4[0]).abs();
+                        let dy = (p40[1] - p4[1]).abs();
+                        if l4 != l40 || dx > 0.01 || dy > 0.01 {
+                            failures.push(format!(
+                                "ppp={ppp:.2} case={case_name} canvas_btn={l4}/{l40}: f4={p4:?} f40={p40:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "Panel width/height drift detected:\n{}",
+            failures.join("\n")
+        );
+    }
+}

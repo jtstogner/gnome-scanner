@@ -16,9 +16,12 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
         .default_width(320.0)
         .width_range(260.0..=max_width)
         .show(ctx, |ui| {
-            ui.set_max_width(ui.available_width());
+            let panel_w = ui.available_width();
+            let scroll_bar_w = ui.spacing().scroll.allocated_width();
+            let content_w = (panel_w - scroll_bar_w - 4.0).max(160.0);
+            ui.set_max_width(panel_w);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            ui.style_mut().spacing.slider_width = (ui.available_width() - 135.0).clamp(80.0, 160.0);
+            ui.style_mut().spacing.slider_width = (content_w - 205.0).clamp(60.0, 130.0);
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -29,16 +32,21 @@ pub(crate) fn render(app: &mut ScannerApp, ctx: &egui::Context) {
             ui.separator();
 
             egui::ScrollArea::vertical()
+                .max_width(panel_w)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
+                    ui.set_max_width(content_w);
                     match app.inspector_tab {
                         InspectorTab::Enhance => render_enhance_tab(app, ctx, ui),
-                        InspectorTab::Export => render_export_tab(app, ctx, ui),
-                        InspectorTab::Ocr => render_ocr_tab(app, ctx, ui),
+                        InspectorTab::Export => render_export_tab(app, ctx, ui, content_w),
+                        InspectorTab::Ocr => render_ocr_tab(app, ctx, ui, content_w),
                     }
                 });
         });
+}
+
+fn fitted_text_width(ui: &egui::Ui, extra_right: f32) -> f32 {
+    (ui.available_width() - extra_right - 12.0).clamp(48.0, 220.0)
 }
 
 fn render_enhance_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -365,14 +373,15 @@ fn render_enhance_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::
     }
 }
 
-fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui, content_w: f32) {
     ui.heading("Export as PDF");
-    let field_w = (ui.available_width() - 125.0).max(80.0);
-    let combo_w = (ui.available_width() - 95.0).clamp(100.0, 190.0);
+    let combo_w = (content_w - 130.0).clamp(80.0, 160.0);
 
     ui.horizontal(|ui| {
         ui.label("Title:");
-        ui.add(egui::TextEdit::singleline(&mut app.pdf_title).desired_width(field_w));
+        let extra = if app.ocr_result.is_some() { 84.0 } else { 0.0 };
+        let w = fitted_text_width(ui, extra);
+        ui.add(egui::TextEdit::singleline(&mut app.pdf_title).desired_width(w));
         if app.ocr_result.is_some()
             && ui
                 .small_button("Smart Fill")
@@ -386,32 +395,37 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
     ui.collapsing("Metadata & Password", |ui| {
         ui.horizontal(|ui| {
             ui.label("Author:");
-            ui.add(egui::TextEdit::singleline(&mut app.pdf_author).desired_width(field_w));
+            let w = fitted_text_width(ui, 0.0);
+            ui.add(egui::TextEdit::singleline(&mut app.pdf_author).desired_width(w));
         });
         ui.horizontal(|ui| {
             ui.label("Subject:");
-            ui.add(egui::TextEdit::singleline(&mut app.pdf_subject).desired_width(field_w));
+            let w = fitted_text_width(ui, 0.0);
+            ui.add(egui::TextEdit::singleline(&mut app.pdf_subject).desired_width(w));
         });
         ui.horizontal(|ui| {
             ui.label("Keywords:");
-            ui.add(egui::TextEdit::singleline(&mut app.pdf_keywords).desired_width(field_w));
+            let w = fitted_text_width(ui, 0.0);
+            ui.add(egui::TextEdit::singleline(&mut app.pdf_keywords).desired_width(w));
         });
         ui.horizontal(|ui| {
             ui.label("Open Password:");
+            let w = fitted_text_width(ui, 0.0);
             ui.add(
                 egui::TextEdit::singleline(&mut app.pdf_user_password)
                     .password(true)
                     .hint_text("Optional AES-256 open password")
-                    .desired_width(field_w),
+                    .desired_width(w),
             );
         });
         ui.horizontal(|ui| {
             ui.label("Owner Password:");
+            let w = fitted_text_width(ui, 0.0);
             ui.add(
                 egui::TextEdit::singleline(&mut app.pdf_owner_password)
                     .password(true)
                     .hint_text("Optional permissions password")
-                    .desired_width(field_w),
+                    .desired_width(w),
             );
         });
     });
@@ -570,11 +584,12 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
         });
         ui.horizontal(|ui| {
             ui.label("Paperless URL:");
+            let w = fitted_text_width(ui, 0.0);
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut app.paperless_url)
                         .hint_text("https://paperless.example.com")
-                        .desired_width(field_w),
+                        .desired_width(w),
                 )
                 .changed()
             {
@@ -583,11 +598,12 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
         });
         ui.horizontal(|ui| {
             ui.label("API Token:");
+            let w = fitted_text_width(ui, 0.0);
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut app.paperless_token)
                         .password(true)
-                        .desired_width(field_w),
+                        .desired_width(w),
                 )
                 .changed()
             {
@@ -596,11 +612,12 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
         });
         ui.horizontal(|ui| {
             ui.label("Tags:");
+            let w = fitted_text_width(ui, 0.0);
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut app.paperless_tags)
                         .hint_text("comma-separated tag IDs")
-                        .desired_width(field_w),
+                        .desired_width(w),
                 )
                 .changed()
             {
@@ -682,7 +699,7 @@ fn render_export_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::U
     });
 }
 
-fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui, content_w: f32) {
     ui.heading("Docling OCR Engine");
 
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -766,8 +783,7 @@ fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) 
     });
 
     ui.add_space(6.0);
-    let combo_w = (ui.available_width() - 95.0).clamp(100.0, 190.0);
-    let field_w = (ui.available_width() - 95.0).max(80.0);
+    let combo_w = (content_w - 130.0).clamp(80.0, 160.0);
 
     egui::ComboBox::from_label("OCR Backend")
         .width(combo_w)
@@ -785,7 +801,8 @@ fn render_ocr_tab(app: &mut ScannerApp, ctx: &egui::Context, ui: &mut egui::Ui) 
 
     ui.horizontal(|ui| {
         ui.label("Languages:");
-        ui.add(egui::TextEdit::singleline(&mut app.ocr_languages_input).desired_width(field_w))
+        let w = fitted_text_width(ui, 0.0);
+        ui.add(egui::TextEdit::singleline(&mut app.ocr_languages_input).desired_width(w))
             .on_hover_text("Comma-separated language codes, e.g. en,fr,de");
     });
     ui.checkbox(&mut app.ocr_force_full_page, "Force full-page OCR");
